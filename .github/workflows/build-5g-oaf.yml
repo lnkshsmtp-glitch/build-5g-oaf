@@ -58,15 +58,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
-            gettext git gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 \
-            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
-            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev \
-            libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch \
-            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
-            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
-            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+            build-essential ccache clang cmake cpio curl device-tree-compiler file \
+            flex gawk gettext git gperf libelf-dev libncurses-dev libpython3-dev \
+            libssl-dev llvm lld ninja-build patch pkgconf python3 python3-pyelftools \
+            python3-setuptools rsync squashfs-tools swig unzip wget xsltproc zlib1g-dev zstd
 
       - name: Clone ImmortalWrt source
         run: |
@@ -77,9 +72,16 @@ jobs:
         run: |
           ./scripts/feeds update -a
 
-          # Native nftables mwan3-nft (25.12+)
-          rm -rf feeds/packages/net/mwan3 feeds/luci/applications/luci-app-mwan3
+          # Remove stock mwan3 & open-app-filter from feeds and re-index
+          rm -rf feeds/packages/net/mwan3 \
+                 feeds/luci/applications/luci-app-mwan3 \
+                 feeds/packages/net/open-app-filter \
+                 feeds/luci/applications/luci-app-appfilter
+          ./scripts/feeds update -i
+
+          # Native nftables mwan3-nft (25.12+) + fix Makefile dep name
           git clone --depth 1 https://github.com/dl12345/mwan3.git package/mwan3-nft
+          sed -i 's/libnetfilter_conntrack/libnetfilter-conntrack/g' package/mwan3-nft/Makefile
           git clone --depth 1 https://github.com/dl12345/luci-app-mwan3.git package/luci-app-mwan3-nft
 
           # OpenAppFilter (DPI)
@@ -136,18 +138,63 @@ jobs:
         if: inputs.device == 'cm4-waveshare'
         working-directory: openwrt
         run: |
-          curl -fsSL "https://openwrt.org/_export/code/docs/guide-user/advanced/expand_root?codeblock=3" \
-            -o files/etc/expand-root.sh
-          grep -q "70-rootpt-resize" files/etc/expand-root.sh || { echo "expand-root.sh invalid"; exit 1; }
-          chmod +x files/etc/expand-root.sh
+          FOUND=0
+          for i in 0 1 2 3 4 5 6 7 8; do
+            curl -fsSL -A "" "https://openwrt.org/_export/code/docs/guide-user/advanced/expand_root?codeblock=${i}" \
+              -o files/etc/expand-root.sh || continue
+            if grep -q "70-rootpt-resize" files/etc/expand-root.sh && grep -q "80-rootfs-resize" files/etc/expand-root.sh; then
+              echo "Fetched official expand-root.sh from codeblock=${i}"
+              FOUND=1
+              break
+            fi
+          done
 
-          cat << 'EOF' > files/etc/uci-defaults/60-setup-expand-root
+          if [ "${FOUND}" -eq 1 ]; then
+            chmod +x files/etc/expand-root.sh
+            cat << 'EOF' > files/etc/uci-defaults/60-setup-expand-root
           #!/bin/sh
           [ -e /etc/rootpt-resize ] && exit 0
           . /etc/expand-root.sh
           sh /etc/uci-defaults/70-rootpt-resize
           EOF
-          chmod +x files/etc/uci-defaults/60-setup-expand-root
+            chmod +x files/etc/uci-defaults/60-setup-expand-root
+          else
+            echo "Official wiki fetch failed; using embedded CM4 SquashFS/f2fs resize scripts"
+            rm -f files/etc/expand-root.sh
+
+            cat << 'EOF' > files/etc/uci-defaults/70-rootpt-resize
+          #!/bin/sh
+          [ -e /etc/rootpt-resize ] && exit 0
+          ROOT_BLK="$(readlink -f /sys/dev/block/"$(awk -e '$9=="/dev/root"{print $3}' /proc/self/mountinfo)")"
+          ROOT_DISK="/dev/$(basename "$(dirname "${ROOT_BLK}")")"
+          ROOT_PART="${ROOT_BLK##*[^0-9]}"
+          [ -b "${ROOT_DISK}" ] && [ -n "${ROOT_PART}" ] || exit 0
+          parted -f -s "${ROOT_DISK}" resizepart "${ROOT_PART}" 100%
+          mount_root done
+          touch /etc/rootpt-resize
+          reboot
+          exit 0
+          EOF
+
+            cat << 'EOF' > files/etc/uci-defaults/80-rootfs-resize
+          #!/bin/sh
+          [ -e /etc/rootpt-resize ] && [ ! -e /etc/rootfs-resize ] || exit 0
+          LOOP_DEV="$(awk -e '$5=="/overlay"{print $9}' /proc/self/mountinfo)"
+          [ -b "${LOOP_DEV}" ] || exit 0
+          FS_TYPE="$(blkid -s TYPE -o value "${LOOP_DEV}")"
+          mount -o remount,ro /overlay 2>/dev/null || true
+          if [ "${FS_TYPE}" = "f2fs" ]; then
+            resize.f2fs -f "${LOOP_DEV}"
+          else
+            resize2fs -f "${LOOP_DEV}"
+          fi
+          mount -o remount,rw /overlay 2>/dev/null || true
+          touch /etc/rootfs-resize
+          reboot
+          exit 0
+          EOF
+            chmod +x files/etc/uci-defaults/70-rootpt-resize files/etc/uci-defaults/80-rootfs-resize
+          fi
 
       - name: Generate .config
         working-directory: openwrt
@@ -174,11 +221,10 @@ jobs:
           CONFIG_PACKAGE_mwan3=y
           CONFIG_PACKAGE_luci-app-mwan3=y
 
-          # 4G/5G Modem Stack + RM530N-GL Flashing
+          # 4G/5G Modem Stack + RM530N-GL Flashing UI
           CONFIG_PACKAGE_modemmanager=y
           CONFIG_PACKAGE_luci-app-5gmodem=y
           CONFIG_PACKAGE_luci-app-qfirehose=y
-          CONFIG_PACKAGE_qfirehose=y
           CONFIG_PACKAGE_usbutils=y
           CONFIG_PACKAGE_usb-modeswitch=y
           CONFIG_PACKAGE_kmod-usb-serial-option=y
@@ -232,6 +278,6 @@ jobs:
             - **Target:** `${{ inputs.device }}` (`${{ env.TARGET }}/${{ env.SUBTARGET }}`, `${{ env.PROFILE }}`)
             - **DPI Filtering:** OpenAppFilter (`luci-app-oaf` + `kmod-oaf`, flow offloading disabled)
             - **Multi-WAN:** Native `nftables` `mwan3-nft` (`dl12345/mwan3`)
-            - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, `qfirehose` / `luci-app-qfirehose`
+            - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, `luci-app-qfirehose` (install `qfirehose` binary via pre-configured 4IceG APK feed)
             - **Wi-Fi:** Netgear A6210 (`kmod-mt76x2u` + `wpad-basic-mbedtls`), auto-AP `${{ inputs.wifi_ssid }}`
           files: release_out/*
