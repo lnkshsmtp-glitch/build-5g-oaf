@@ -24,24 +24,28 @@ permissions:
   contents: write
 
 jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Select target board(s)
+        id: set-matrix
+        run: |
+          CM4='{"board":"cm4","target":"bcm27xx","subtarget":"bcm2711","profile":"rpi-4","is_sdcard":"true"}'
+          MT3000='{"board":"mt3000","target":"mediatek","subtarget":"filogic","profile":"glinet_gl-mt3000","is_sdcard":"false"}'
+          case "${{ inputs.target_device }}" in
+            cm4)    echo "matrix={\"include\":[$CM4]}" >> "$GITHUB_OUTPUT" ;;
+            mt3000) echo "matrix={\"include\":[$MT3000]}" >> "$GITHUB_OUTPUT" ;;
+            *)      echo "matrix={\"include\":[$CM4,$MT3000]}" >> "$GITHUB_OUTPUT" ;;
+          esac
+
   build:
+    needs: setup
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - board: cm4
-            target: bcm27xx
-            subtarget: bcm2711
-            profile: rpi-4
-            is_sdcard: true
-          - board: mt3000
-            target: mediatek
-            subtarget: filogic
-            profile: glinet_gl-mt3000
-            is_sdcard: false
-
-    if: ${{ inputs.target_device == 'both' || inputs.target_device == matrix.board }}
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
 
     steps:
       - name: Free up GitHub Runner disk space
@@ -171,95 +175,3 @@ jobs:
 
           # OpenAppFilter (DPI app & protocol filtering)
           CONFIG_PACKAGE_luci-app-oaf=y
-          CONFIG_PACKAGE_appfilter=y
-          CONFIG_PACKAGE_kmod-oaf=y
-
-          # 4G/5G Quectel RM530N-GL + ModemManager + luci-app-5gmodem
-          CONFIG_PACKAGE_usbutils=y
-          CONFIG_PACKAGE_usb-modeswitch=y
-          CONFIG_PACKAGE_kmod-usb-serial-option=y
-          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
-          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
-          CONFIG_PACKAGE_kmod-usbmon=y
-          CONFIG_PACKAGE_modemmanager=y
-          CONFIG_PACKAGE_luci-proto-modemmanager=y
-          CONFIG_PACKAGE_sms-tool=y
-          CONFIG_PACKAGE_luci-app-5gmodem=y
-
-          # Quectel Firmware Flashing (QFirehose + LuCI UI)
-          CONFIG_PACKAGE_qfirehose=y
-          CONFIG_PACKAGE_luci-app-qfirehose=y
-          CONFIG_PACKAGE_debugfs=y
-
-          # Netgear A6210 USB Wi-Fi (MT7612U) & AP stack
-          CONFIG_PACKAGE_kmod-mt76x2u=y
-          CONFIG_PACKAGE_wpad-basic-mbedtls=y
-          CONFIG_PACKAGE_iw=y
-          CONFIG_PACKAGE_iwinfo=y
-          CONFIG_PACKAGE_wireless-regdb=y
-          EOF
-
-          if [ "${IS_SDCARD}" = "true" ]; then
-            cat << 'EOF' >> .config
-          # CM4 Waveshare Dual-ETH (RTL8153) + SD-card auto-resize tools
-          CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
-          CONFIG_PACKAGE_parted=y
-          CONFIG_PACKAGE_losetup=y
-          CONFIG_PACKAGE_resize2fs=y
-          CONFIG_PACKAGE_blkid=y
-          CONFIG_PACKAGE_e2fsprogs=y
-          CONFIG_PACKAGE_f2fs-tools=y
-          EOF
-          fi
-
-          make defconfig
-          # Verify qfirehose and luci-app-qfirehose were resolved in .config
-          grep -E "CONFIG_PACKAGE_(qfirehose|luci-app-qfirehose|luci-app-5gmodem|luci-app-oaf)=" .config
-
-      - name: Download source tarballs
-        working-directory: openwrt
-        run: make download -j$(nproc)
-
-      - name: Compile firmware (45-90 min)
-        working-directory: openwrt
-        run: |
-          make -j$(nproc) || make -j1 V=s
-
-      - name: Stage build outputs for release
-        run: |
-          mkdir -p out-${{ matrix.board }}
-          OUT="openwrt/bin/targets/${{ matrix.target }}/${{ matrix.subtarget }}"
-          cp "${OUT}"/*squashfs*.img.gz out-${{ matrix.board }}/ 2>/dev/null || true
-          cp "${OUT}"/*squashfs*.bin out-${{ matrix.board }}/ 2>/dev/null || true
-          cp "${OUT}"/sha256sums out-${{ matrix.board }}/sha256sums-${{ matrix.board }}
-          ls -lh out-${{ matrix.board }}/
-
-      - name: Upload temporary artifact for release job
-        uses: actions/upload-artifact@v4
-        with:
-          name: firmware-${{ matrix.board }}
-          path: out-${{ matrix.board }}/*
-          retention-days: 1
-
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download compiled board images
-        uses: actions/download-artifact@v4
-        with:
-          path: release-files
-          merge-multiple: true
-
-      - name: Publish combined GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: "immortalwrt-25.12-5g-oaf-b${{ github.run_number }}"
-          name: "ImmortalWrt 25.12 (OAF + 5G + QFirehose + A6210) Build #${{ github.run_number }}"
-          body: |
-            - **Targets:** Raspberry Pi CM4 (`rpi-4`, SquashFS + SD auto-resize) & GL.iNet GL-MT3000 (`glinet_gl-mt3000`, SquashFS)
-            - **DPI Filtering:** OpenAppFilter (`luci-app-oaf`, `appfilter`, `kmod-oaf`)
-            - **5G Modem:** Quectel RM530N-GL (`ModemManager`, `luci-proto-modemmanager`, `luci-app-5gmodem`)
-            - **Modem Flashing:** `qfirehose` (V1.4.21) + `luci-app-qfirehose` baked into ROM
-            - **Wi-Fi AP:** Netgear A6210 (`kmod-mt76x2u`) + auto-configured AP (`SSID: ${{ inputs.wifi_ssid }}`)
-          files: release-files/*
