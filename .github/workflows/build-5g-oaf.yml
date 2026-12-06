@@ -1,18 +1,29 @@
-name: Build Custom ImmortalWrt 25.12 (CM4 & GL-MT3000)
+name: Build Custom ImmortalWrt 25.12 (CM4 / GL-MT3000)
 
 on:
   workflow_dispatch:
     inputs:
+      device:
+        description: "Target device to build"
+        type: choice
+        required: true
+        default: "cm4-waveshare"
+        options:
+          - cm4-waveshare
+          - gl-mt3000
       branch:
         description: "ImmortalWrt git branch or tag"
+        type: string
         required: true
         default: "openwrt-25.12"
       wifi_ssid:
         description: "Default Auto-AP SSID"
+        type: string
         required: true
         default: "ImmortalWrt-5G"
       wifi_pass:
         description: "Default Auto-AP Password (min 8 chars)"
+        type: string
         required: true
         default: "ChangeMe1234!"
 
@@ -22,24 +33,21 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: cm4-waveshare
-            target: bcm27xx
-            subtarget: bcm2711
-            profile: rpi-4
-            is_cm4: true
-            artifact_glob: "*rpi-4*squashfs-*.img.gz"
-          - name: gl-mt3000
-            target: mediatek
-            subtarget: filogic
-            profile: glinet_gl-mt3000
-            is_cm4: false
-            artifact_glob: "*glinet_gl-mt3000*squashfs-sysupgrade.bin"
-
     steps:
+      - name: Set target parameters
+        run: |
+          if [ "${{ inputs.device }}" = "cm4-waveshare" ]; then
+            echo "TARGET=bcm27xx" >> "$GITHUB_ENV"
+            echo "SUBTARGET=bcm2711" >> "$GITHUB_ENV"
+            echo "PROFILE=rpi-4" >> "$GITHUB_ENV"
+            echo "ARTIFACT_GLOB=*rpi-4*squashfs-*.img.gz" >> "$GITHUB_ENV"
+          else
+            echo "TARGET=mediatek" >> "$GITHUB_ENV"
+            echo "SUBTARGET=filogic" >> "$GITHUB_ENV"
+            echo "PROFILE=glinet_gl-mt3000" >> "$GITHUB_ENV"
+            echo "ARTIFACT_GLOB=*glinet_gl-mt3000*squashfs-sysupgrade.bin" >> "$GITHUB_ENV"
+          fi
+
       - name: Free up GitHub runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -67,38 +75,32 @@ jobs:
       - name: Add custom feeds and third-party packages
         working-directory: openwrt
         run: |
-          # 1. Update official feeds
           ./scripts/feeds update -a
 
-          # 2. Replace legacy iptables mwan3 with native nftables mwan3-nft (25.12+)
+          # Native nftables mwan3-nft (25.12+)
           rm -rf feeds/packages/net/mwan3 feeds/luci/applications/luci-app-mwan3
           git clone --depth 1 https://github.com/dl12345/mwan3.git package/mwan3-nft
           git clone --depth 1 https://github.com/dl12345/luci-app-mwan3.git package/luci-app-mwan3-nft
 
-          # 3. Clone OpenAppFilter (DPI for BitTorrent, apps, custom features)
+          # OpenAppFilter (DPI)
           git clone --depth 1 https://github.com/destan19/OpenAppFilter.git package/OpenAppFilter
 
-          # 4. Clone luci-app-5gmodem (fildunsky)
+          # 5G Modem UI + QFirehose LuCI
           git clone --depth 1 https://github.com/fildunsky/luci-app-5gmodem.git package/luci-app-5gmodem
-
-          # 5. Clone QFirehose LuCI app for Quectel RM530N-GL / Qualcomm firmware upgrades
           git clone --depth 1 https://github.com/4IceG/luci-app-qfirehose.git package/luci-app-qfirehose
 
-          # 6. Install all feeds
           ./scripts/feeds install -a
 
-      - name: Stage custom overlay files (Wi-Fi AP, OAF Firewall fix, Feeds, CM4 Resize)
+      - name: Stage custom overlay files
         working-directory: openwrt
         run: |
           mkdir -p files/etc/uci-defaults files/etc/apk/repositories.d files/etc/apk/keys
 
-          # Pre-configure 4IceG APK feed + key for qfirehose / modem extras updates
           echo 'https://ghproxy.net/https://raw.githubusercontent.com/4IceG/Modem-extras-apk/main/myapk/packages.adb' \
             > files/etc/apk/repositories.d/customfeeds.list
           curl -fsSL https://github.com/4IceG/Modem-extras-apk/raw/refs/heads/main/myapk/IceG-apkpub.pem \
             -o files/etc/apk/keys/IceG-apkpub.pem
 
-          # First-boot script: Auto-configure AP on Netgear A6210 (and MT3000 onboard radios)
           cat << 'EOF' > files/etc/uci-defaults/95-auto-wifi-ap
           #!/bin/sh
           wifi config
@@ -121,7 +123,6 @@ jobs:
           sed -i "s|\${WIFI_PASS}|${{ inputs.wifi_pass }}|g" files/etc/uci-defaults/95-auto-wifi-ap
           chmod +x files/etc/uci-defaults/95-auto-wifi-ap
 
-          # First-boot script: Disable flow offloading so OpenAppFilter DPI sees all packets
           cat << 'EOF' > files/etc/uci-defaults/96-oaf-firewall-compat
           #!/bin/sh
           uci set firewall.@defaults[0].flow_offloading='0'
@@ -132,7 +133,7 @@ jobs:
           chmod +x files/etc/uci-defaults/96-oaf-firewall-compat
 
       - name: Stage CM4-only expand-root.sh
-        if: ${{ matrix.is_cm4 }}
+        if: inputs.device == 'cm4-waveshare'
         working-directory: openwrt
         run: |
           curl -fsSL "https://openwrt.org/_export/code/docs/guide-user/advanced/expand_root?codeblock=3" \
@@ -152,9 +153,9 @@ jobs:
         working-directory: openwrt
         run: |
           cat << EOF > .config
-          CONFIG_TARGET_${{ matrix.target }}=y
-          CONFIG_TARGET_${{ matrix.target }}_${{ matrix.subtarget }}=y
-          CONFIG_TARGET_${{ matrix.target }}_${{ matrix.subtarget }}_DEVICE_${{ matrix.profile }}=y
+          CONFIG_TARGET_${{ env.TARGET }}=y
+          CONFIG_TARGET_${{ env.TARGET }}_${{ env.SUBTARGET }}=y
+          CONFIG_TARGET_${{ env.TARGET }}_${{ env.SUBTARGET }}_DEVICE_${{ env.PROFILE }}=y
 
           # Base LuCI & Tools
           CONFIG_PACKAGE_luci=y
@@ -164,7 +165,7 @@ jobs:
           CONFIG_PACKAGE_curl=y
           CONFIG_PACKAGE_unzip=y
 
-          # OpenAppFilter (DPI: BitTorrent, Apps, Custom Rules)
+          # OpenAppFilter (DPI)
           CONFIG_PACKAGE_luci-app-oaf=y
           CONFIG_PACKAGE_kmod-oaf=y
           CONFIG_PACKAGE_appfilter=y
@@ -173,7 +174,7 @@ jobs:
           CONFIG_PACKAGE_mwan3=y
           CONFIG_PACKAGE_luci-app-mwan3=y
 
-          # 4G/5G Modem Stack + RM530N-GL Firmware Flashing
+          # 4G/5G Modem Stack + RM530N-GL Flashing
           CONFIG_PACKAGE_modemmanager=y
           CONFIG_PACKAGE_luci-app-5gmodem=y
           CONFIG_PACKAGE_luci-app-qfirehose=y
@@ -187,13 +188,12 @@ jobs:
           CONFIG_PACKAGE_sms-tool=y
           CONFIG_PACKAGE_picocom=y
 
-          # Netgear A6210 USB Wi-Fi (MT7612U) + AP Mode Support
+          # Netgear A6210 USB Wi-Fi (MT7612U) + AP Mode
           CONFIG_PACKAGE_kmod-mt76x2u=y
           CONFIG_PACKAGE_wpad-basic-mbedtls=y
           EOF
 
-          # CM4 Waveshare Dual-Eth & SD Card Auto-Resize Packages
-          if [ "${{ matrix.is_cm4 }}" = "true" ]; then
+          if [ "${{ inputs.device }}" = "cm4-waveshare" ]; then
             cat << 'EOF' >> .config
           CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
           CONFIG_PACKAGE_parted=y
@@ -213,24 +213,23 @@ jobs:
 
       - name: Compile ImmortalWrt firmware
         working-directory: openwrt
-        run: |
-          make -j$(nproc) || make -j1 V=s
+        run: make -j$(nproc) || make -j1 V=s
 
       - name: Prepare release artifacts
         working-directory: openwrt
         run: |
           mkdir -p "${GITHUB_WORKSPACE}/release_out"
-          OUT_DIR="bin/targets/${{ matrix.target }}/${{ matrix.subtarget }}"
-          cp ${OUT_DIR}/${{ matrix.artifact_glob }} "${GITHUB_WORKSPACE}/release_out/"
-          cp ${OUT_DIR}/sha256sums "${GITHUB_WORKSPACE}/release_out/${{ matrix.name }}-sha256sums.txt"
+          OUT_DIR="bin/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}"
+          cp ${OUT_DIR}/${{ env.ARTIFACT_GLOB }} "${GITHUB_WORKSPACE}/release_out/"
+          cp ${OUT_DIR}/sha256sums "${GITHUB_WORKSPACE}/release_out/${{ inputs.device }}-sha256sums.txt"
 
       - name: Publish firmware to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "immortalwrt-25.12-b${{ github.run_number }}"
-          name: "ImmortalWrt 25.12 Custom (CM4 & GL-MT3000) Build #${{ github.run_number }}"
+          tag_name: "immortalwrt-25.12-${{ inputs.device }}-b${{ github.run_number }}"
+          name: "ImmortalWrt 25.12 ${{ inputs.device }} (Build #${{ github.run_number }})"
           body: |
-            - **Targets:** RPi CM4 Waveshare (`rpi-4`) & GL.iNet GL-MT3000 (`glinet_gl-mt3000`)
+            - **Target:** `${{ inputs.device }}` (`${{ env.TARGET }}/${{ env.SUBTARGET }}`, `${{ env.PROFILE }}`)
             - **DPI Filtering:** OpenAppFilter (`luci-app-oaf` + `kmod-oaf`, flow offloading disabled)
             - **Multi-WAN:** Native `nftables` `mwan3-nft` (`dl12345/mwan3`)
             - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, `qfirehose` / `luci-app-qfirehose`
