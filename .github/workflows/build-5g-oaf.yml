@@ -1,0 +1,265 @@
+name: Build ImmortalWrt 25.12 (OAF + 5G + QFirehose + A6210)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_device:
+        description: "Device to compile"
+        type: choice
+        default: both
+        options:
+          - both
+          - cm4
+          - mt3000
+      wifi_ssid:
+        description: "Default Wi-Fi AP SSID"
+        type: string
+        default: "ImmortalWrt-5G"
+      wifi_password:
+        description: "Default Wi-Fi AP Password (min 8 chars)"
+        type: string
+        default: "ChangeMe1234!"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: cm4
+            target: bcm27xx
+            subtarget: bcm2711
+            profile: rpi-4
+            is_sdcard: true
+          - board: mt3000
+            target: mediatek
+            subtarget: filogic
+            profile: glinet_gl-mt3000
+            is_sdcard: false
+
+    if: ${{ inputs.target_device == 'both' || inputs.target_device == matrix.board }}
+
+    steps:
+      - name: Free up GitHub Runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install ImmortalWrt build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            flex gawk gcc-multilib g++-multilib gettext git gperf haveged help2man \
+            intltool jq libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool lrzsz msmtp \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pyelftools \
+            python3-setuptools qemu-utils rsync scons squashfs-tools subversion \
+            swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clone ImmortalWrt 25.12 source
+        run: |
+          git clone --depth=1 -b openwrt-25.12 https://github.com/immortalwrt/immortalwrt.git openwrt
+
+      - name: Add OpenAppFilter, luci-app-5gmodem, qfirehose & luci-app-qfirehose
+        working-directory: openwrt
+        run: |
+          # 1. OpenAppFilter (DPI app/protocol filter: kmod-oaf + appfilter + luci-app-oaf)
+          git clone --depth=1 https://github.com/destan19/OpenAppFilter.git package/OpenAppFilter
+
+          # 2. luci-app-qfirehose (LuCI frontend for Quectel firmware flashing)
+          git clone --depth=1 https://github.com/4IceG/luci-app-qfirehose.git package/luci-app-qfirehose
+
+          # 3. Feeds for luci-app-5gmodem and qfirehose (Quectel QFirehose V1.4.21)
+          echo "src-git modem5g https://github.com/fildunsky/luci-app-5gmodem.git" >> feeds.conf.default
+          echo "src-git wwand https://github.com/ddimension/openwrt-repo.git;stable" >> feeds.conf.default
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a -p packages
+          ./scripts/feeds install -a -p luci
+          ./scripts/feeds install -a -p routing
+          ./scripts/feeds install -a -p telephony
+          ./scripts/feeds install -a -p modem5g
+          # Install ONLY qfirehose from wwand feed to avoid shadowing standard packages
+          ./scripts/feeds install -p wwand qfirehose
+
+      - name: Stage rootfs overlay files (Auto-AP, QFirehose symlink, CM4 SD resize)
+        working-directory: openwrt
+        env:
+          WIFI_SSID: ${{ inputs.wifi_ssid }}
+          WIFI_PASS: ${{ inputs.wifi_password }}
+          IS_SDCARD: ${{ matrix.is_sdcard }}
+        run: |
+          mkdir -p files/etc/uci-defaults
+
+          # 1. Auto-configure Wi-Fi AP (covers Netgear A6210 mt76x2u & MT3000 onboard Wi-Fi)
+          cat << EOF > files/etc/uci-defaults/90-auto-wifi-ap
+          #!/bin/sh
+          wifi config
+          for dev in \$(uci show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
+              uci set wireless.\${dev}.disabled='0'
+          done
+          for iface in \$(uci show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+              uci set wireless.\${iface}.disabled='0'
+              uci set wireless.\${iface}.mode='ap'
+              uci set wireless.\${iface}.network='lan'
+              uci set wireless.\${iface}.encryption='psk2'
+              uci set wireless.\${iface}.ssid='${WIFI_SSID}'
+              uci set wireless.\${iface}.key='${WIFI_PASS}'
+          done
+          uci commit wireless
+          exit 0
+          EOF
+          chmod +x files/etc/uci-defaults/90-auto-wifi-ap
+
+          # 2. Ensure both qfirehose and QFirehose binary names resolve cleanly
+          cat << 'EOF' > files/etc/uci-defaults/91-qfirehose-symlink
+          #!/bin/sh
+          if [ -x /usr/bin/QFirehose ] && [ ! -e /usr/bin/qfirehose ]; then
+              ln -sf /usr/bin/QFirehose /usr/bin/qfirehose
+          elif [ -x /usr/bin/qfirehose ] && [ ! -e /usr/bin/QFirehose ]; then
+              ln -sf /usr/bin/qfirehose /usr/bin/QFirehose
+          fi
+          exit 0
+          EOF
+          chmod +x files/etc/uci-defaults/91-qfirehose-symlink
+
+          # 3. CM4-only: Official OpenWrt SD-card SquashFS auto-resize script
+          if [ "${IS_SDCARD}" = "true" ]; then
+            curl -fsSL "https://openwrt.org/_export/code/docs/guide-user/advanced/expand_root?codeblock=3" \
+              -o files/etc/expand-root.sh
+            grep -q "70-rootpt-resize" files/etc/expand-root.sh || { echo "expand-root.sh download invalid"; exit 1; }
+            chmod +x files/etc/expand-root.sh
+
+            cat << 'EOF' > files/etc/uci-defaults/60-setup-expand-root
+          #!/bin/sh
+          [ -e /etc/rootpt-resize ] && exit 0
+          . /etc/expand-root.sh
+          sh /etc/uci-defaults/70-rootpt-resize
+          EOF
+            chmod +x files/etc/uci-defaults/60-setup-expand-root
+          fi
+
+      - name: Generate board .config
+        working-directory: openwrt
+        env:
+          TARGET: ${{ matrix.target }}
+          SUBTARGET: ${{ matrix.subtarget }}
+          PROFILE: ${{ matrix.profile }}
+          IS_SDCARD: ${{ matrix.is_sdcard }}
+        run: |
+          cat << EOF > .config
+          CONFIG_TARGET_${TARGET}=y
+          CONFIG_TARGET_${TARGET}_${SUBTARGET}=y
+          CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${PROFILE}=y
+
+          # Base LuCI & utilities
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-compat=y
+          CONFIG_PACKAGE_cgi-io=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_nano=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_unzip=y
+          CONFIG_PACKAGE_picocom=y
+
+          # OpenAppFilter (DPI app & protocol filtering)
+          CONFIG_PACKAGE_luci-app-oaf=y
+          CONFIG_PACKAGE_appfilter=y
+          CONFIG_PACKAGE_kmod-oaf=y
+
+          # 4G/5G Quectel RM530N-GL + ModemManager + luci-app-5gmodem
+          CONFIG_PACKAGE_usbutils=y
+          CONFIG_PACKAGE_usb-modeswitch=y
+          CONFIG_PACKAGE_kmod-usb-serial-option=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+          CONFIG_PACKAGE_kmod-usbmon=y
+          CONFIG_PACKAGE_modemmanager=y
+          CONFIG_PACKAGE_luci-proto-modemmanager=y
+          CONFIG_PACKAGE_sms-tool=y
+          CONFIG_PACKAGE_luci-app-5gmodem=y
+
+          # Quectel Firmware Flashing (QFirehose + LuCI UI)
+          CONFIG_PACKAGE_qfirehose=y
+          CONFIG_PACKAGE_luci-app-qfirehose=y
+          CONFIG_PACKAGE_debugfs=y
+
+          # Netgear A6210 USB Wi-Fi (MT7612U) & AP stack
+          CONFIG_PACKAGE_kmod-mt76x2u=y
+          CONFIG_PACKAGE_wpad-basic-mbedtls=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_iwinfo=y
+          CONFIG_PACKAGE_wireless-regdb=y
+          EOF
+
+          if [ "${IS_SDCARD}" = "true" ]; then
+            cat << 'EOF' >> .config
+          # CM4 Waveshare Dual-ETH (RTL8153) + SD-card auto-resize tools
+          CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
+          CONFIG_PACKAGE_parted=y
+          CONFIG_PACKAGE_losetup=y
+          CONFIG_PACKAGE_resize2fs=y
+          CONFIG_PACKAGE_blkid=y
+          CONFIG_PACKAGE_e2fsprogs=y
+          CONFIG_PACKAGE_f2fs-tools=y
+          EOF
+          fi
+
+          make defconfig
+          # Verify qfirehose and luci-app-qfirehose were resolved in .config
+          grep -E "CONFIG_PACKAGE_(qfirehose|luci-app-qfirehose|luci-app-5gmodem|luci-app-oaf)=" .config
+
+      - name: Download source tarballs
+        working-directory: openwrt
+        run: make download -j$(nproc)
+
+      - name: Compile firmware (45-90 min)
+        working-directory: openwrt
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Stage build outputs for release
+        run: |
+          mkdir -p out-${{ matrix.board }}
+          OUT="openwrt/bin/targets/${{ matrix.target }}/${{ matrix.subtarget }}"
+          cp "${OUT}"/*squashfs*.img.gz out-${{ matrix.board }}/ 2>/dev/null || true
+          cp "${OUT}"/*squashfs*.bin out-${{ matrix.board }}/ 2>/dev/null || true
+          cp "${OUT}"/sha256sums out-${{ matrix.board }}/sha256sums-${{ matrix.board }}
+          ls -lh out-${{ matrix.board }}/
+
+      - name: Upload temporary artifact for release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.board }}
+          path: out-${{ matrix.board }}/*
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download compiled board images
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Publish combined GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "immortalwrt-25.12-5g-oaf-b${{ github.run_number }}"
+          name: "ImmortalWrt 25.12 (OAF + 5G + QFirehose + A6210) Build #${{ github.run_number }}"
+          body: |
+            - **Targets:** Raspberry Pi CM4 (`rpi-4`, SquashFS + SD auto-resize) & GL.iNet GL-MT3000 (`glinet_gl-mt3000`, SquashFS)
+            - **DPI Filtering:** OpenAppFilter (`luci-app-oaf`, `appfilter`, `kmod-oaf`)
+            - **5G Modem:** Quectel RM530N-GL (`ModemManager`, `luci-proto-modemmanager`, `luci-app-5gmodem`)
+            - **Modem Flashing:** `qfirehose` (V1.4.21) + `luci-app-qfirehose` baked into ROM
+            - **Wi-Fi AP:** Netgear A6210 (`kmod-mt76x2u`) + auto-configured AP (`SSID: ${{ inputs.wifi_ssid }}`)
+          files: release-files/*
