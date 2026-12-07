@@ -1,26 +1,42 @@
-name: Build Custom ImmortalWrt 25.12 SDK+IB (CM4 / GL-MT3000)
+name: Build Custom 5G + OAF Firmware (SDK + ImageBuilder)
 
 on:
   workflow_dispatch:
     inputs:
+      distro:
+        description: "Firmware distribution"
+        type: choice
+        required: true
+        default: "immortalwrt"
+        options:
+          - immortalwrt
+          - openwrt
       device:
-        description: "Target device to build"
+        description: "Target hardware"
         type: choice
         required: true
         default: "cm4-waveshare"
         options:
           - cm4-waveshare
           - gl-mt3000
-      version:
-        description: "ImmortalWrt release version"
-        type: string
+      version_mode:
+        description: "Firmware version selection (25.12+ APK releases)"
+        type: choice
         required: true
+        default: "latest"
+        options:
+          - latest
+          - specific
+      specific_version:
+        description: "Specific release version (used only if version_mode is 'specific', e.g. 25.12.2)"
+        type: string
+        required: false
         default: "25.12.2"
       wifi_ssid:
         description: "Default Auto-AP SSID"
         type: string
         required: true
-        default: "ImmortalWrt-5G"
+        default: "OpenWrt-5G"
       wifi_pass:
         description: "Default Auto-AP Password (min 8 chars)"
         type: string
@@ -34,19 +50,62 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Set target parameters
+      - name: Resolve target, distro, and firmware version
         run: |
+          DISTRO="${{ inputs.distro }}"
+          echo "DISTRO=${DISTRO}" >> "$GITHUB_ENV"
+
           if [ "${{ inputs.device }}" = "cm4-waveshare" ]; then
-            echo "TARGET=bcm27xx" >> "$GITHUB_ENV"
-            echo "SUBTARGET=bcm2711" >> "$GITHUB_ENV"
-            echo "PROFILE=rpi-4" >> "$GITHUB_ENV"
-            echo "ARTIFACT_GLOB=*rpi-4*squashfs-*.img.gz" >> "$GITHUB_ENV"
+            TARGET="bcm27xx"
+            SUBTARGET="bcm2711"
+            PROFILE="rpi-4"
+            ARTIFACT_GLOB="*rpi-4*squashfs-*.img.gz"
           else
-            echo "TARGET=mediatek" >> "$GITHUB_ENV"
-            echo "SUBTARGET=filogic" >> "$GITHUB_ENV"
-            echo "PROFILE=glinet_gl-mt3000" >> "$GITHUB_ENV"
-            echo "ARTIFACT_GLOB=*glinet_gl-mt3000*squashfs-sysupgrade.bin" >> "$GITHUB_ENV"
+            TARGET="mediatek"
+            SUBTARGET="filogic"
+            PROFILE="glinet_gl-mt3000"
+            ARTIFACT_GLOB="*glinet_gl-mt3000*squashfs-sysupgrade.bin"
           fi
+
+          # Match distro's default wpad variant to avoid apk hostapd/wpa-supplicant conflicts
+          if [ "${DISTRO}" = "immortalwrt" ]; then
+            WPAD_PKG="wpad-openssl"
+          else
+            WPAD_PKG="wpad-basic-mbedtls"
+          fi
+
+          # Resolve version: latest stable with SDK+IB available, or user-specified version
+          if [ "${{ inputs.version_mode }}" = "latest" ]; then
+            CANDIDATES="$(curl -fsSL "https://downloads.${DISTRO}.org/releases/" \
+              | grep -oE 'href="[0-9]+\.[0-9]+\.[0-9]+/"' \
+              | sed -E 's/^href="|\/"$//g' \
+              | sort -Vr \
+              | head -n 6)"
+
+            RESOLVED_VERSION=""
+            for v in ${CANDIDATES}; do
+              SUMS_URL="https://downloads.${DISTRO}.org/releases/${v}/targets/${TARGET}/${SUBTARGET}/sha256sums"
+              if SUMS="$(curl -fsSL "${SUMS_URL}" 2>/dev/null)"; then
+                if echo "${SUMS}" | grep -qE "${DISTRO}-sdk-" && echo "${SUMS}" | grep -qE "${DISTRO}-imagebuilder-"; then
+                  RESOLVED_VERSION="${v}"
+                  break
+                fi
+              fi
+            done
+            test -n "${RESOLVED_VERSION}" || { echo "ERROR: Could not resolve latest ${DISTRO} release with SDK+IB"; exit 1; }
+          else
+            RESOLVED_VERSION="${{ inputs.specific_version }}"
+            test -n "${RESOLVED_VERSION}" || { echo "ERROR: specific_version must be set when version_mode is 'specific'"; exit 1; }
+          fi
+
+          echo "TARGET=${TARGET}" >> "$GITHUB_ENV"
+          echo "SUBTARGET=${SUBTARGET}" >> "$GITHUB_ENV"
+          echo "PROFILE=${PROFILE}" >> "$GITHUB_ENV"
+          echo "ARTIFACT_GLOB=${ARTIFACT_GLOB}" >> "$GITHUB_ENV"
+          echo "WPAD_PKG=${WPAD_PKG}" >> "$GITHUB_ENV"
+          echo "VERSION=${RESOLVED_VERSION}" >> "$GITHUB_ENV"
+
+          echo "Selected: ${DISTRO} ${RESOLVED_VERSION} (${TARGET}/${SUBTARGET}, profile=${PROFILE}, wpad=${WPAD_PKG})"
 
       - name: Install host dependencies
         run: |
@@ -56,13 +115,13 @@ jobs:
             libssl-dev patch pkgconf python3 python3-setuptools rsync \
             unzip wget xsltproc zlib1g-dev zstd
 
-      - name: Download and extract ImmortalWrt SDK & ImageBuilder
+      - name: Download and extract SDK & ImageBuilder
         run: |
-          BASE="https://downloads.immortalwrt.org/releases/${{ inputs.version }}/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}"
+          BASE="https://downloads.${{ env.DISTRO }}.org/releases/${{ env.VERSION }}/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}"
           SUMS="$(curl -fsSL "${BASE}/sha256sums")"
 
-          SDK_FILE="$(echo "${SUMS}" | grep -oE "immortalwrt-sdk-[^ ]+\.tar\.(zst|xz)" | head -n1)"
-          IB_FILE="$(echo "${SUMS}" | grep -oE "immortalwrt-imagebuilder-[^ ]+\.tar\.(zst|xz)" | head -n1)"
+          SDK_FILE="$(echo "${SUMS}" | grep -oE "${{ env.DISTRO }}-sdk-[^ ]+\.tar\.(zst|xz)" | head -n1)"
+          IB_FILE="$(echo "${SUMS}" | grep -oE "${{ env.DISTRO }}-imagebuilder-[^ ]+\.tar\.(zst|xz)" | head -n1)"
 
           test -n "${SDK_FILE}" || { echo "SDK archive not found at ${BASE}"; exit 1; }
           test -n "${IB_FILE}" || { echo "ImageBuilder archive not found at ${BASE}"; exit 1; }
@@ -76,7 +135,7 @@ jobs:
           tar -xf "${IB_FILE}" -C ib --strip-components=1
           rm -f "${SDK_FILE}" "${IB_FILE}"
 
-      - name: Compile custom packages in SDK (mwan3-nft & QFirehose)
+      - name: Compile custom packages in SDK (mwan3-nft, QFirehose, and OAF on OpenWrt)
         working-directory: sdk
         run: |
           # Update SDK feeds and drop stock iptables mwan3 before indexing
@@ -88,11 +147,11 @@ jobs:
           # 1. Native nftables mwan3 + LuCI UI (dl12345)
           git clone --depth 1 https://github.com/dl12345/mwan3.git package/mwan3-nft
           sed -i 's/libnetfilter_conntrack/libnetfilter-conntrack/g' package/mwan3-nft/Makefile
+          sed -i 's/^PKG_RELEASE:=.*/PKG_RELEASE:=99/' package/mwan3-nft/Makefile
 
           git clone --depth 1 https://github.com/dl12345/luci-app-mwan3.git package/luci-app-mwan3-nft
           LUCI_MWAN3_DIR="$(dirname "$(find package/luci-app-mwan3-nft -maxdepth 3 -name Makefile | head -n1)")"
           sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' "${LUCI_MWAN3_DIR}/Makefile"
-          # Ensure apk prefers mwan3-nft LuCI over stock ImmortalWrt luci-app-mwan3
           grep -q '^PKG_VERSION:=' "${LUCI_MWAN3_DIR}/Makefile" || \
             sed -i '/include .*luci\.mk/i PKG_VERSION:=26.999.3.6' "${LUCI_MWAN3_DIR}/Makefile"
 
@@ -103,9 +162,27 @@ jobs:
           rm -rf tmp_qfirehose
           sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' package/luci-app-qfirehose/Makefile
 
+          # 3. For official OpenWrt only: pull ImmortalWrt's Kernel 6.12-patched OpenAppFilter + LuCI
+          if [ "${{ env.DISTRO }}" = "openwrt" ]; then
+            SERIES="openwrt-${{ env.VERSION }}"
+            SERIES="${SERIES%.*}"
+
+            git clone --depth 1 --filter=blob:none --sparse -b "${SERIES}" https://github.com/immortalwrt/packages.git tmp_im_pkgs \
+              || git clone --depth 1 --filter=blob:none --sparse -b openwrt-25.12 https://github.com/immortalwrt/packages.git tmp_im_pkgs
+            git -C tmp_im_pkgs sparse-checkout set net/open-app-filter
+            mv tmp_im_pkgs/net/open-app-filter package/open-app-filter
+            rm -rf tmp_im_pkgs
+
+            git clone --depth 1 --filter=blob:none --sparse -b "${SERIES}" https://github.com/immortalwrt/luci.git tmp_im_luci \
+              || git clone --depth 1 --filter=blob:none --sparse -b openwrt-25.12 https://github.com/immortalwrt/luci.git tmp_im_luci
+            git -C tmp_im_luci sparse-checkout set applications/luci-app-appfilter
+            mv tmp_im_luci/applications/luci-app-appfilter package/luci-app-appfilter
+            rm -rf tmp_im_luci
+            sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' package/luci-app-appfilter/Makefile
+          fi
+
           make defconfig
 
-          # Compile only the 4 custom packages + their small build deps
           build_pkg() {
             local target="$1"
             echo "=== Compiling ${target} ==="
@@ -122,6 +199,11 @@ jobs:
           build_pkg "package/mwan3-nft"
           build_pkg "${LUCI_MWAN3_DIR}"
 
+          if [ "${{ env.DISTRO }}" = "openwrt" ]; then
+            build_pkg "package/open-app-filter"
+            build_pkg "package/luci-app-appfilter"
+          fi
+
       - name: Stage custom APKs into ImageBuilder
         run: |
           mkdir -p ib/packages
@@ -131,7 +213,11 @@ jobs:
             -name 'qfirehose-*.apk' -o \
             -name 'luci-app-qfirehose-*.apk' -o \
             -name 'mwan3-*.apk' -o \
-            -name 'luci-app-mwan3-*.apk' \
+            -name 'luci-app-mwan3-*.apk' -o \
+            -name 'kmod-oaf-*.apk' -o \
+            -name 'appfilter-*.apk' -o \
+            -name 'open-app-filter-*.apk' -o \
+            -name 'luci-app-appfilter-*.apk' \
           \) -exec cp -v {} ib/packages/ \;
 
           # Download latest luci-app-5gmodem APK directly from GitHub Releases
@@ -143,11 +229,15 @@ jobs:
 
           echo "=== Staged local APKs ==="
           ls -lh ib/packages/
-          for pkg in qfirehose luci-app-qfirehose mwan3 luci-app-mwan3 luci-app-5gmodem; do
+          REQUIRED_APKS="qfirehose luci-app-qfirehose mwan3 luci-app-mwan3 luci-app-5gmodem"
+          if [ "${{ env.DISTRO }}" = "openwrt" ]; then
+            REQUIRED_APKS="${REQUIRED_APKS} kmod-oaf luci-app-appfilter"
+          fi
+          for pkg in ${REQUIRED_APKS}; do
             ls ib/packages/${pkg}-*.apk >/dev/null 2>&1 || { echo "Missing expected APK: ${pkg}"; exit 1; }
           done
 
-      - name: Stage custom overlay files (Wi-Fi AP, OAF Firewall fix, CM4 Resize)
+      - name: Stage custom overlay files (Wi-Fi AP & OAF Firewall compat)
         run: |
           mkdir -p files/etc/uci-defaults
 
@@ -174,7 +264,7 @@ jobs:
           sed -i "s|\${WIFI_PASS}|${{ inputs.wifi_pass }}|g" files/etc/uci-defaults/95-auto-wifi-ap
           chmod +x files/etc/uci-defaults/95-auto-wifi-ap
 
-          # Disable flow offloading so OpenAppFilter (kmod-oaf) sees all packets
+          # Disable flow offloading so OpenAppFilter (kmod-oaf) inspects all traffic
           cat << 'EOF' > files/etc/uci-defaults/96-oaf-firewall-compat
           #!/bin/sh
           uci set firewall.@defaults[0].flow_offloading='0'
@@ -255,7 +345,7 @@ jobs:
             usbutils usb-modeswitch kmod-usb-serial-option \
             kmod-usb-net-cdc-mbim kmod-usb-net-qmi-wwan kmod-usbmon \
             sms-tool picocom \
-            kmod-mt76x2u wpad-basic-mbedtls"
+            kmod-mt76x2u ${{ env.WPAD_PKG }}"
 
           if [ "${{ inputs.device }}" = "cm4-waveshare" ]; then
             PKGS="${PKGS} kmod-usb-net-rtl8152 parted losetup resize2fs blkid e2fsprogs f2fs-tools"
@@ -270,11 +360,16 @@ jobs:
         working-directory: ib
         run: |
           MANIFEST="$(ls bin/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}/*.manifest | head -n1)"
-          echo "=== Key packages in ${MANIFEST} ==="
-          grep -E '^(mwan3|luci-app-mwan3|kmod-oaf|luci-app-appfilter|qfirehose|luci-app-qfirehose|luci-app-5gmodem|kmod-mt76x2u|wpad-basic-mbedtls) ' "${MANIFEST}"
+          EXPECTED_MWAN3_VER="$(basename "$(ls packages/mwan3-*.apk | head -n1)" .apk | sed 's/^mwan3-//')"
 
-          # Confirm nftables mwan3 3.x (not stock 2.x iptables) was installed
-          grep -qE '^mwan3 - 3\.' "${MANIFEST}" || { echo "ERROR: Wrong mwan3 version installed (expected 3.x nftables)"; exit 1; }
+          echo "=== Key packages in ${MANIFEST} ==="
+          grep -E "^(mwan3|luci-app-mwan3|kmod-oaf|luci-app-appfilter|qfirehose|luci-app-qfirehose|luci-app-5gmodem|kmod-mt76x2u|${{ env.WPAD_PKG }}) " "${MANIFEST}"
+
+          grep -qF "mwan3 - ${EXPECTED_MWAN3_VER}" "${MANIFEST}" || {
+            echo "ERROR: Expected local mwan3-nft (${EXPECTED_MWAN3_VER}) in manifest, got:"
+            grep '^mwan3 ' "${MANIFEST}" || true
+            exit 1
+          }
           grep -q '^kmod-oaf ' "${MANIFEST}" || { echo "ERROR: kmod-oaf missing from manifest"; exit 1; }
           grep -q '^qfirehose ' "${MANIFEST}" || { echo "ERROR: qfirehose missing from manifest"; exit 1; }
 
@@ -282,7 +377,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: sdk-error-log-${{ inputs.device }}
+          name: sdk-error-log-${{ env.DISTRO }}-${{ inputs.device }}
           path: sdk_error.log
           if-no-files-found: ignore
 
@@ -293,18 +388,18 @@ jobs:
           OUT_DIR="bin/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}"
           cp ${OUT_DIR}/${{ env.ARTIFACT_GLOB }} "${GITHUB_WORKSPACE}/release_out/"
           cp ${OUT_DIR}/*.manifest "${GITHUB_WORKSPACE}/release_out/"
-          cp ${OUT_DIR}/sha256sums "${GITHUB_WORKSPACE}/release_out/${{ inputs.device }}-sha256sums.txt"
+          cp ${OUT_DIR}/sha256sums "${GITHUB_WORKSPACE}/release_out/${{ env.DISTRO }}-${{ inputs.device }}-sha256sums.txt"
 
       - name: Publish firmware to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "immortalwrt-${{ inputs.version }}-${{ inputs.device }}-b${{ github.run_number }}"
-          name: "ImmortalWrt ${{ inputs.version }} ${{ inputs.device }} (Build #${{ github.run_number }})"
+          tag_name: "${{ env.DISTRO }}-${{ env.VERSION }}-${{ inputs.device }}-b${{ github.run_number }}"
+          name: "${{ env.DISTRO }} ${{ env.VERSION }} ${{ inputs.device }} (Build #${{ github.run_number }})"
           body: |
+            - **Distro / Version:** `${{ env.DISTRO }}` `${{ env.VERSION }}` (`${{ inputs.version_mode }}`)
             - **Target:** `${{ inputs.device }}` (`${{ env.TARGET }}/${{ env.SUBTARGET }}`, `${{ env.PROFILE }}`)
-            - **Build Method:** ImmortalWrt `${{ inputs.version }}` SDK + ImageBuilder
             - **DPI Filtering:** OpenAppFilter (`luci-app-appfilter` + `kmod-oaf`, flow offloading disabled)
-            - **Multi-WAN:** Native `nftables` `mwan3` 3.x (`dl12345/mwan3`)
+            - **Multi-WAN:** Native `nftables` `mwan3-nft` (`dl12345/mwan3`)
             - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, native `qfirehose` + `luci-app-qfirehose`
-            - **Wi-Fi:** Netgear A6210 (`kmod-mt76x2u` + `wpad-basic-mbedtls`), auto-AP `${{ inputs.wifi_ssid }}`
+            - **Wi-Fi:** Netgear A6210 (`kmod-mt76x2u` + `${{ env.WPAD_PKG }}`), auto-AP `${{ inputs.wifi_ssid }}`
           files: release_out/*
