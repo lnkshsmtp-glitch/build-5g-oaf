@@ -158,7 +158,6 @@ jobs:
           ./scripts/feeds install -a
 
           # 1. Native nftables mwan3 + LuCI UI (dl12345)
-          # Clone LuCI UI into package/luci-app-mwan3 so luci.mk names the APK 'luci-app-mwan3'
           git clone --depth 1 https://github.com/dl12345/mwan3.git package/mwan3-nft
           sed -i 's/libnetfilter_conntrack/libnetfilter-conntrack/g' package/mwan3-nft/Makefile
           sed -i 's/^PKG_RELEASE:=.*/PKG_RELEASE:=99/' package/mwan3-nft/Makefile
@@ -176,7 +175,7 @@ jobs:
           rm -rf tmp_qfirehose
           sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' package/luci-app-qfirehose/Makefile
 
-          # 3. OpenAppFilter (either latest stable release from destan19/OpenAppFilter or ImmortalWrt feed)
+          # 3. OpenAppFilter (latest stable release from destan19/OpenAppFilter or ImmortalWrt feed)
           if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
             OAF_TAG="$(curl -fsSL \
               -H "Accept: application/vnd.github+json" \
@@ -205,43 +204,37 @@ jobs:
 
             sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' package/luci-app-oaf/Makefile
 
-            # Ensure APK version sorts above ImmortalWrt's date-versioned (2026.xx.xx) repo packages
-            # and disable Kernel 6.12 -Werror for kmod-oaf
             OAF_VER_CLEAN="$(echo "${OAF_TAG:-6.0.0}" | sed -E 's/^[^0-9]*//; s/[^0-9.].*$//')"
             test -n "${OAF_VER_CLEAN}" || OAF_VER_CLEAN="6.0.0"
 
-            OAF_VER_CLEAN="${OAF_VER_CLEAN}" python3 - << 'PYEOF'
-          import os, re
-
-          ver = f"2099.{os.environ['OAF_VER_CLEAN']}"
-          werror_hook = (
-              "\ndefine DisableOafWerror\n"
-              "\tfor f in $$(find $(PKG_BUILD_DIR) -maxdepth 3 -name Makefile); do \\\n"
-              "\t\tsed -i 's/-Werror//g' \"$$f\"; \\\n"
-              "\t\tgrep -q 'app_filter\\.o' \"$$f\" && printf '\\nccflags-y += -Wno-error -Wno-error=unused-variable -Wno-error=missing-prototypes\\n' >> \"$$f\" || true; \\\n"
-              "\tdone\n"
-              "endef\n"
-              "Hooks/Prepare/Post += DisableOafWerror\n\n"
-          )
-
-          for path in ["package/oaf/Makefile", "package/open-app-filter/Makefile", "package/luci-app-oaf/Makefile"]:
-              txt = open(path).read()
-              if "PKG_SOURCE_URL" not in txt:
-                  if re.search(r"^PKG_VERSION:=", txt, re.M):
-                      txt = re.sub(r"^PKG_VERSION:=.*$", f"PKG_VERSION:={ver}", txt, flags=re.M)
-                  else:
-                      txt = re.sub(r"^(include (?:\$\(INCLUDE_DIR\)/package\.mk|\$\(TOPDIR\)/feeds/luci/luci\.mk).*)$",
-                                   f"PKG_VERSION:={ver}\n\\1", txt, count=1, flags=re.M)
-                  if re.search(r"^PKG_RELEASE:=", txt, re.M):
-                      txt = re.sub(r"^PKG_RELEASE:=.*$", "PKG_RELEASE:=99", txt, flags=re.M)
-                  else:
-                      txt = re.sub(r"^(include (?:\$\(INCLUDE_DIR\)/package\.mk|\$\(TOPDIR\)/feeds/luci/luci\.mk).*)$",
-                                   "PKG_RELEASE:=99\n\\1", txt, count=1, flags=re.M)
-              if path == "package/oaf/Makefile":
-                  idx = txt.index("$(eval")
-                  txt = txt[:idx] + werror_hook + txt[idx:]
-              open(path, "w").write(txt)
-          PYEOF
+            OAF_VER_CLEAN="${OAF_VER_CLEAN}" python3 -c 'import sys,textwrap; exec(textwrap.dedent(sys.argv[1]))' '
+              import os, re
+              ver = "2099." + os.environ["OAF_VER_CLEAN"]
+              hook = (
+                  "\ndefine DisableOafWerror\n"
+                  "\tfor f in $$(find $(PKG_BUILD_DIR) -maxdepth 3 -name Makefile); do \\\n"
+                  "\t\tsed -i \"s/-Werror//g\" \"$$f\"; \\\n"
+                  "\t\tgrep -q \"app_filter\\.o\" \"$$f\" && printf \"\\nccflags-y += -Wno-error -Wno-error=unused-variable -Wno-error=missing-prototypes\\n\" >> \"$$f\" || true; \\\n"
+                  "\tdone\n"
+                  "endef\n"
+                  "Hooks/Prepare/Post += DisableOafWerror\n\n"
+              )
+              for path in ["package/oaf/Makefile", "package/open-app-filter/Makefile", "package/luci-app-oaf/Makefile"]:
+                  txt = open(path).read()
+                  if "PKG_SOURCE_URL" not in txt:
+                      if re.search(r"^PKG_VERSION:=", txt, re.M):
+                          txt = re.sub(r"^PKG_VERSION:=.*$", "PKG_VERSION:=" + ver, txt, flags=re.M)
+                      else:
+                          txt = re.sub(r"^(include (?:\$\(INCLUDE_DIR\)/package\.mk|\$\(TOPDIR\)/feeds/luci/luci\.mk).*)$", "PKG_VERSION:=" + ver + "\n\\1", txt, count=1, flags=re.M)
+                      if re.search(r"^PKG_RELEASE:=", txt, re.M):
+                          txt = re.sub(r"^PKG_RELEASE:=.*$", "PKG_RELEASE:=99", txt, flags=re.M)
+                      else:
+                          txt = re.sub(r"^(include (?:\$\(INCLUDE_DIR\)/package\.mk|\$\(TOPDIR\)/feeds/luci/luci\.mk).*)$", "PKG_RELEASE:=99\n\\1", txt, count=1, flags=re.M)
+                  if path == "package/oaf/Makefile":
+                      idx = txt.index("$(eval")
+                      txt = txt[:idx] + hook + txt[idx:]
+                  open(path, "w").write(txt)
+            '
 
           elif [ "${{ env.DISTRO }}" = "openwrt" ]; then
             echo "OAF_TAG=immortalwrt-feed" >> "$GITHUB_ENV"
@@ -254,22 +247,21 @@ jobs:
             mv tmp_im_pkgs/net/open-app-filter package/open-app-filter
             rm -rf tmp_im_pkgs
 
-            # Disable Kernel 6.12 -Werror for kmod-oaf on official OpenWrt
-            python3 - << 'PYEOF'
-          p = "package/open-app-filter/Makefile"
-          txt = open(p).read()
-          hook = (
-              "\ndefine DisableOafWerror\n"
-              "\tfor f in $$(find $(PKG_BUILD_DIR) -maxdepth 3 -name Makefile); do \\\n"
-              "\t\tsed -i 's/-Werror//g' \"$$f\"; \\\n"
-              "\t\tgrep -q 'app_filter\\.o' \"$$f\" && printf '\\nccflags-y += -Wno-error -Wno-error=unused-variable -Wno-error=missing-prototypes\\n' >> \"$$f\" || true; \\\n"
-              "\tdone\n"
-              "endef\n"
-              "Hooks/Prepare/Post += DisableOafWerror\n\n"
-          )
-          idx = txt.index("$(eval")
-          open(p, "w").write(txt[:idx] + hook + txt[idx:])
-          PYEOF
+            python3 -c 'import sys,textwrap; exec(textwrap.dedent(sys.argv[1]))' '
+              p = "package/open-app-filter/Makefile"
+              txt = open(p).read()
+              hook = (
+                  "\ndefine DisableOafWerror\n"
+                  "\tfor f in $$(find $(PKG_BUILD_DIR) -maxdepth 3 -name Makefile); do \\\n"
+                  "\t\tsed -i \"s/-Werror//g\" \"$$f\"; \\\n"
+                  "\t\tgrep -q \"app_filter\\.o\" \"$$f\" && printf \"\\nccflags-y += -Wno-error -Wno-error=unused-variable -Wno-error=missing-prototypes\\n\" >> \"$$f\" || true; \\\n"
+                  "\tdone\n"
+                  "endef\n"
+                  "Hooks/Prepare/Post += DisableOafWerror\n\n"
+              )
+              idx = txt.index("$(eval")
+              open(p, "w").write(txt[:idx] + hook + txt[idx:])
+            '
 
             git clone --depth 1 --filter=blob:none --sparse -b "${SERIES}" https://github.com/immortalwrt/luci.git tmp_im_luci \
               || git clone --depth 1 --filter=blob:none --sparse -b openwrt-25.12 https://github.com/immortalwrt/luci.git tmp_im_luci
@@ -328,14 +320,14 @@ jobs:
           \) -exec cp -v {} ib/packages/ \;
 
           # Download latest luci-app-5gmodem APK using authenticated GitHub API (avoids 403 rate limit)
-          APK_URL="$(curl -fsSL \
+          APK_URL="$(curl -fsSL --retry 3 \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             https://api.github.com/repos/fildunsky/luci-app-5gmodem/releases/latest \
             | jq -r '.assets[] | select(.name | test("^luci-app-5gmodem-[0-9].*\\.apk$")) | .browser_download_url' \
             | head -n1)"
           test -n "${APK_URL}" || { echo "luci-app-5gmodem APK not found"; exit 1; }
-          curl -fL "${APK_URL}" -o "ib/packages/$(basename "${APK_URL}")"
+          curl -fL --retry 3 "${APK_URL}" -o "ib/packages/$(basename "${APK_URL}")"
 
           echo "=== Staged local APKs ==="
           ls -lh ib/packages/
@@ -352,45 +344,51 @@ jobs:
           done
 
       - name: Stage custom overlay files (Wi-Fi AP & OAF Firewall compat)
+        env:
+          WIFI_SSID: ${{ inputs.wifi_ssid }}
+          WIFI_PASS: ${{ inputs.wifi_pass }}
         run: |
           mkdir -p files/etc/uci-defaults
+          SSID_ESC="${WIFI_SSID//\'/\'\\\'\'}"
+          PASS_ESC="${WIFI_PASS//\'/\'\\\'\'}"
 
           # Auto-configure AP on Netgear A6210 & onboard radios on first boot
-          cat << 'EOF' > files/etc/uci-defaults/95-auto-wifi-ap
-          #!/bin/sh
-          wifi config
-          i=0
-          while uci -q get wireless.radio${i} >/dev/null 2>&1; do
-            uci set wireless.radio${i}.disabled='0'
-            uci set wireless.radio${i}.country='US'
-            uci set wireless.default_radio${i}.disabled='0'
-            uci set wireless.default_radio${i}.mode='ap'
-            uci set wireless.default_radio${i}.network='lan'
-            uci set wireless.default_radio${i}.ssid="${WIFI_SSID}"
-            uci set wireless.default_radio${i}.encryption='psk2'
-            uci set wireless.default_radio${i}.key="${WIFI_PASS}"
-            i=$((i + 1))
-          done
-          uci commit wireless
-          exit 0
-          EOF
-          sed -i "s|\${WIFI_SSID}|${{ inputs.wifi_ssid }}|g" files/etc/uci-defaults/95-auto-wifi-ap
-          sed -i "s|\${WIFI_PASS}|${{ inputs.wifi_pass }}|g" files/etc/uci-defaults/95-auto-wifi-ap
-          chmod +x files/etc/uci-defaults/95-auto-wifi-ap
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'wifi config' \
+            'i=0' \
+            'while uci -q get wireless.radio${i} >/dev/null 2>&1; do' \
+            "  uci set wireless.radio\${i}.disabled='0'" \
+            "  uci set wireless.radio\${i}.country='US'" \
+            "  uci set wireless.default_radio\${i}.disabled='0'" \
+            "  uci set wireless.default_radio\${i}.mode='ap'" \
+            "  uci set wireless.default_radio\${i}.network='lan'" \
+            "  uci set wireless.default_radio\${i}.ssid='${SSID_ESC}'" \
+            "  uci set wireless.default_radio\${i}.encryption='psk2'" \
+            "  uci set wireless.default_radio\${i}.key='${PASS_ESC}'" \
+            '  i=$((i + 1))' \
+            'done' \
+            'uci commit wireless' \
+            'exit 0' \
+            > files/etc/uci-defaults/95-auto-wifi-ap
 
           # Disable flow offloading so OpenAppFilter (kmod-oaf) inspects all traffic
-          cat << 'EOF' > files/etc/uci-defaults/96-oaf-firewall-compat
-          #!/bin/sh
-          uci set firewall.@defaults[0].flow_offloading='0'
-          uci set firewall.@defaults[0].flow_offloading_hw='0'
-          uci commit firewall
-          exit 0
-          EOF
-          chmod +x files/etc/uci-defaults/96-oaf-firewall-compat
+          printf '%s\n' \
+            '#!/bin/sh' \
+            "uci set firewall.@defaults[0].flow_offloading='0'" \
+            "uci set firewall.@defaults[0].flow_offloading_hw='0'" \
+            'uci commit firewall' \
+            'exit 0' \
+            > files/etc/uci-defaults/96-oaf-firewall-compat
+
+          chmod +x files/etc/uci-defaults/95-auto-wifi-ap files/etc/uci-defaults/96-oaf-firewall-compat
+          sh -n files/etc/uci-defaults/95-auto-wifi-ap
+          sh -n files/etc/uci-defaults/96-oaf-firewall-compat
 
       - name: Stage CM4-only expand-root.sh
         if: inputs.device == 'cm4-waveshare'
         run: |
+          mkdir -p files/etc/uci-defaults
           FOUND=0
           for i in 0 1 2 3 4 5 6 7 8; do
             curl -fsSL -A "" "https://openwrt.org/_export/code/docs/guide-user/advanced/expand_root?codeblock=${i}" \
@@ -404,41 +402,151 @@ jobs:
 
           if [ "${FOUND}" -eq 1 ]; then
             chmod +x files/etc/expand-root.sh
-            cat << 'EOF' > files/etc/uci-defaults/60-setup-expand-root
-          #!/bin/sh
-          [ -e /etc/rootpt-resize ] && exit 0
-          . /etc/expand-root.sh
-          sh /etc/uci-defaults/70-rootpt-resize
-          EOF
+            printf '%s\n' \
+              '#!/bin/sh' \
+              '[ -e /etc/rootpt-resize ] && exit 0' \
+              '. /etc/expand-root.sh' \
+              'sh /etc/uci-defaults/70-rootpt-resize' \
+              > files/etc/uci-defaults/60-setup-expand-root
             chmod +x files/etc/uci-defaults/60-setup-expand-root
+            sh -n files/etc/uci-defaults/60-setup-expand-root
           else
             echo "Wiki fetch unavailable; using embedded CM4 SquashFS/f2fs resize scripts"
             rm -f files/etc/expand-root.sh
 
-            cat << 'EOF' > files/etc/uci-defaults/70-rootpt-resize
-          #!/bin/sh
-          [ -e /etc/rootpt-resize ] && exit 0
-          ROOT_BLK="$(readlink -f /sys/dev/block/"$(awk -e '$9=="/dev/root"{print $3}' /proc/self/mountinfo)")"
-          ROOT_DISK="/dev/$(basename "$(dirname "${ROOT_BLK}")")"
-          ROOT_PART="${ROOT_BLK##*[^0-9]}"
-          [ -b "${ROOT_DISK}" ] && [ -n "${ROOT_PART}" ] || exit 0
-          parted -f -s "${ROOT_DISK}" resizepart "${ROOT_PART}" 100%
-          mount_root done
-          touch /etc/rootpt-resize
-          reboot
-          exit 0
-          EOF
+            printf '%s\n' \
+              '#!/bin/sh' \
+              '[ -e /etc/rootpt-resize ] && exit 0' \
+              'ROOT_BLK="$(readlink -f /sys/dev/block/"$(awk '\''$9=="/dev/root"{print $3}'\'' /proc/self/mountinfo)")"' \
+              'ROOT_DISK="/dev/$(basename "$(dirname "${ROOT_BLK}")")"' \
+              'ROOT_PART="${ROOT_BLK##*[^0-9]}"' \
+              '[ -b "${ROOT_DISK}" ] && [ -n "${ROOT_PART}" ] || exit 0' \
+              'parted -f -s "${ROOT_DISK}" resizepart "${ROOT_PART}" 100%' \
+              'mount_root done' \
+              'touch /etc/rootpt-resize' \
+              'reboot' \
+              'exit 0' \
+              > files/etc/uci-defaults/70-rootpt-resize
 
-            cat << 'EOF' > files/etc/uci-defaults/80-rootfs-resize
-          #!/bin/sh
-          [ -e /etc/rootpt-resize ] && [ ! -e /etc/rootfs-resize ] || exit 0
-          LOOP_DEV="$(awk -e '$5=="/overlay"{print $9}' /proc/self/mountinfo)"
-          [ -b "${LOOP_DEV}" ] || exit 0
-          FS_TYPE="$(blkid -s TYPE -o value "${LOOP_DEV}")"
-          mount -o remount,ro /overlay 2>/dev/null || true
-          if [ "${FS_TYPE}" = "f2fs" ]; then
-            resize.f2fs -f "${LOOP_DEV}"
-          else
-            resize2fs -f "${LOOP_DEV}"
+            printf '%s\n' \
+              '#!/bin/sh' \
+              '[ -e /etc/rootpt-resize ] && [ ! -e /etc/rootfs-resize ] || exit 0' \
+              'LOOP_DEV="$(awk '\''$5=="/overlay"{print $9}'\'' /proc/self/mountinfo)"' \
+              '[ -b "${LOOP_DEV}" ] || exit 0' \
+              'FS_TYPE="$(blkid -s TYPE -o value "${LOOP_DEV}")"' \
+              'mount -o remount,ro /overlay 2>/dev/null || true' \
+              'if [ "${FS_TYPE}" = "f2fs" ]; then' \
+              '  resize.f2fs -f "${LOOP_DEV}"' \
+              'else' \
+              '  resize2fs -f "${LOOP_DEV}"' \
+              'fi' \
+              'mount -o remount,rw /overlay 2>/dev/null || true' \
+              'touch /etc/rootfs-resize' \
+              'reboot' \
+              'exit 0' \
+              > files/etc/uci-defaults/80-rootfs-resize
+
+            chmod +x files/etc/uci-defaults/70-rootpt-resize files/etc/uci-defaults/80-rootfs-resize
+            sh -n files/etc/uci-defaults/70-rootpt-resize
+            sh -n files/etc/uci-defaults/80-rootfs-resize
           fi
-        
+
+      - name: Build firmware image with ImageBuilder
+        working-directory: ib
+        run: |
+          if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
+            OAF_PKGS="kmod-oaf luci-app-oaf"
+            ls packages/appfilter-*.apk >/dev/null 2>&1 && OAF_PKGS="${OAF_PKGS} appfilter"
+            ls packages/open-app-filter-*.apk >/dev/null 2>&1 && OAF_PKGS="${OAF_PKGS} open-app-filter"
+          else
+            OAF_PKGS="luci-app-appfilter"
+          fi
+
+          # Match the exact package name built from dl12345/luci-app-mwan3
+          if ls packages/luci-app-mwan3-nft-*.apk >/dev/null 2>&1; then
+            LUCI_MWAN3_PKG="luci-app-mwan3-nft"
+          else
+            LUCI_MWAN3_PKG="luci-app-mwan3"
+          fi
+          echo "LUCI_MWAN3_PKG=${LUCI_MWAN3_PKG}" >> "$GITHUB_ENV"
+
+          PKGS="luci luci-compat luci-app-ttyd nano curl unzip \
+            ${OAF_PKGS} \
+            mwan3 ${LUCI_MWAN3_PKG} \
+            modemmanager luci-app-5gmodem qfirehose luci-app-qfirehose \
+            usbutils usb-modeswitch kmod-usb-serial-option \
+            kmod-usb-net-cdc-mbim kmod-usb-net-qmi-wwan kmod-usbmon \
+            sms-tool picocom \
+            kmod-mt76x2u ${{ env.WPAD_PKG }}"
+
+          if [ "${{ inputs.device }}" = "cm4-waveshare" ]; then
+            PKGS="${PKGS} kmod-usb-net-rtl8152 parted losetup resize2fs blkid e2fsprogs f2fs-tools"
+          fi
+
+          make image \
+            PROFILE="${{ env.PROFILE }}" \
+            FILES="${GITHUB_WORKSPACE}/files" \
+            PACKAGES="${PKGS}"
+
+      - name: Verify built package manifest
+        working-directory: ib
+        run: |
+          MANIFEST="$(ls bin/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}/*.manifest | head -n1)"
+          EXPECTED_MWAN3_VER="$(basename "$(ls packages/mwan3-*.apk | head -n1)" .apk | sed 's/^mwan3-//')"
+          EXPECTED_LUCI_MWAN3_VER="$(basename "$(ls packages/${{ env.LUCI_MWAN3_PKG }}-[0-9]*.apk | head -n1)" .apk | sed "s/^${{ env.LUCI_MWAN3_PKG }}-//")"
+
+          echo "=== Key packages in ${MANIFEST} ==="
+          grep -E "^(mwan3|luci-app-mwan3|luci-app-mwan3-nft|kmod-oaf|appfilter|open-app-filter|luci-app-oaf|luci-app-appfilter|qfirehose|luci-app-qfirehose|luci-app-5gmodem|kmod-mt76x2u|${{ env.WPAD_PKG }}) " "${MANIFEST}"
+
+          grep -qF "mwan3 - ${EXPECTED_MWAN3_VER}" "${MANIFEST}" || {
+            echo "ERROR: Expected local mwan3-nft (${EXPECTED_MWAN3_VER}) in manifest, got:"
+            grep '^mwan3 ' "${MANIFEST}" || true
+            exit 1
+          }
+          grep -qF "${{ env.LUCI_MWAN3_PKG }} - ${EXPECTED_LUCI_MWAN3_VER}" "${MANIFEST}" || {
+            echo "ERROR: Expected local ${{ env.LUCI_MWAN3_PKG }} (${EXPECTED_LUCI_MWAN3_VER}) in manifest, got:"
+            grep -E '^luci-app-mwan3' "${MANIFEST}" || true
+            exit 1
+          }
+          grep -q '^kmod-oaf ' "${MANIFEST}" || { echo "ERROR: kmod-oaf missing from manifest"; exit 1; }
+          if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
+            EXPECTED_OAF_VER="$(basename "$(ls packages/kmod-oaf-*.apk | head -n1)" .apk | sed 's/^kmod-oaf-//')"
+            grep -qF "kmod-oaf - ${EXPECTED_OAF_VER}" "${MANIFEST}" || {
+              echo "ERROR: Expected upstream kmod-oaf (${EXPECTED_OAF_VER}) in manifest, got:"
+              grep '^kmod-oaf ' "${MANIFEST}" || true
+              exit 1
+            }
+          fi
+          grep -q '^qfirehose ' "${MANIFEST}" || { echo "ERROR: qfirehose missing from manifest"; exit 1; }
+          grep -q '^luci-app-5gmodem ' "${MANIFEST}" || { echo "ERROR: luci-app-5gmodem missing from manifest"; exit 1; }
+
+      - name: Upload SDK error log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-error-log-${{ env.DISTRO }}-${{ inputs.device }}
+          path: sdk_error.log
+          if-no-files-found: ignore
+
+      - name: Prepare release artifacts
+        working-directory: ib
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/release_out"
+          OUT_DIR="bin/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}"
+          cp ${OUT_DIR}/${{ env.ARTIFACT_GLOB }} "${GITHUB_WORKSPACE}/release_out/"
+          cp ${OUT_DIR}/*.manifest "${GITHUB_WORKSPACE}/release_out/"
+          cp ${OUT_DIR}/sha256sums "${GITHUB_WORKSPACE}/release_out/${{ env.DISTRO }}-${{ inputs.device }}-sha256sums.txt"
+
+      - name: Publish firmware to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "${{ env.DISTRO }}-${{ env.VERSION }}-${{ inputs.device }}-b${{ github.run_number }}"
+          name: "${{ env.DISTRO }} ${{ env.VERSION }} ${{ inputs.device }} (Build #${{ github.run_number }})"
+          body: |
+            - **Distro / Version:** `${{ env.DISTRO }}` `${{ env.VERSION }}` (`${{ inputs.version_mode }}`)
+            - **Target:** `${{ inputs.device }}` (`${{ env.TARGET }}/${{ env.SUBTARGET }}`, `${{ env.PROFILE }}`)
+            - **DPI Filtering:** OpenAppFilter `${{ env.OAF_TAG }}` (`${{ inputs.oaf_source }}`, flow offloading disabled)
+            - **Multi-WAN:** Native `nftables` `mwan3-nft` (`dl12345/mwan3`)
+            - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, native `qfirehose` + `luci-app-qfirehose`
+            - **Wi-Fi:** Netgear A6210 (`kmod-mt76x2u` + `${{ env.WPAD_PKG }}`), auto-AP `${{ inputs.wifi_ssid }}`
+          files: release_out/*
