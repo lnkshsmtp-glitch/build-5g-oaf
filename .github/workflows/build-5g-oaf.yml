@@ -33,6 +33,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
+      CCACHE_MAXSIZE: "4G"
     steps:
       - name: Set target parameters
         run: |
@@ -48,31 +51,33 @@ jobs:
             echo "ARTIFACT_GLOB=*glinet_gl-mt3000*squashfs-sysupgrade.bin" >> "$GITHUB_ENV"
           fi
 
-      - name: Free up GitHub runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
-          df -h
-
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential ccache clang cmake cpio curl device-tree-compiler file \
-            flex gawk gettext git gperf libelf-dev libncurses-dev libpython3-dev \
-            libssl-dev llvm lld ninja-build patch pkgconf python3 python3-pyelftools \
-            python3-setuptools rsync squashfs-tools swig unzip wget xsltproc zlib1g-dev zstd
+            build-essential ccache cpio curl device-tree-compiler file \
+            flex gawk gettext git libelf-dev libncurses-dev libpython3-dev \
+            libssl-dev ninja-build patch pkgconf python3 python3-pyelftools \
+            python3-setuptools rsync squashfs-tools swig unzip wget xsltproc \
+            zlib1g-dev zstd
 
       - name: Clone ImmortalWrt source
         run: |
           git clone --depth 1 -b "${{ inputs.branch }}" https://github.com/immortalwrt/immortalwrt.git openwrt
 
-      - name: Add custom feeds and third-party packages
-        working-directory: openwrt
-        run: |
-          ./scripts/feeds update -a
+      - name: Restore ccache and download cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: immortalwrt-${{ inputs.branch }}-${{ inputs.device }}-ccache-${{ github.run_id }}
+          restore-keys: |
+            immortalwrt-${{ inputs.branch }}-${{ inputs.device }}-ccache-        - name: Add custom feeds and third-party packages working-directory: openwrt run: \vert{} ./scripts/feeds update -a            # Fix libffi 3.4.7 fficonfig.h path mismatch on aarch64 sed -i 's\vert{}\$(PKG_BUILD_DIR)/[^ ]*fficonfig\.h\vert{}$$(find$(PKG_BUILD_DIR) -maxdepth 3 -name fficonfig.h -print -quit)|' \
+            feeds/packages/libs/libffi/Makefile
+          grep -n 'fficonfig.h' feeds/packages/libs/libffi/Makefile
 
-          # Remove stock mwan3 from feeds and re-index (retaining ImmortalWrt's built-in open-app-filter)
+          # Remove stock mwan3 from feeds and re-index (keep ImmortalWrt's built-in open-app-filter)
           rm -rf feeds/packages/net/mwan3 feeds/luci/applications/luci-app-mwan3
           ./scripts/feeds update -i
 
@@ -201,6 +206,10 @@ jobs:
           CONFIG_TARGET_${{ env.TARGET }}_${{ env.SUBTARGET }}=y
           CONFIG_TARGET_${{ env.TARGET }}_${{ env.SUBTARGET }}_DEVICE_${{ env.PROFILE }}=y
 
+          # Speed up repeat builds via ccache
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+
           # Base LuCI & Utilities
           CONFIG_PACKAGE_luci=y
           CONFIG_PACKAGE_luci-compat=y
@@ -250,12 +259,12 @@ jobs:
 
       - name: Download source packages
         working-directory: openwrt
-        run: make download -j$(nproc)
+        run: make download -j8
 
       - name: Compile ImmortalWrt firmware
         working-directory: openwrt
         run: |
-          if ! make -j$(nproc); then
+          if ! make -j$(($(nproc) + 1)); then
             echo "Parallel build failed. Re-running single-threaded to isolate error..."
             make -j1 V=s > build_error.log 2>&1 || {
               tail -n 120 build_error.log
@@ -263,31 +272,6 @@ jobs:
             }
           fi
 
-      - name: Upload error log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-error-log-${{ inputs.device }}
-          path: openwrt/build_error.log
-          if-no-files-found: ignore
-
-      - name: Prepare release artifacts
-        working-directory: openwrt
-        run: |
-          mkdir -p "${GITHUB_WORKSPACE}/release_out"
-          OUT_DIR="bin/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}"
-          cp ${OUT_DIR}/${{ env.ARTIFACT_GLOB }} "${GITHUB_WORKSPACE}/release_out/"
-          cp ${OUT_DIR}/sha256sums "${GITHUB_WORKSPACE}/release_out/${{ inputs.device }}-sha256sums.txt"
-
-      - name: Publish firmware to GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: "immortalwrt-25.12-${{ inputs.device }}-b${{ github.run_number }}"
-          name: "ImmortalWrt 25.12 ${{ inputs.device }} (Build #${{ github.run_number }})"
-          body: |
-            - **Target:** `${{ inputs.device }}` (`${{ env.TARGET }}/${{ env.SUBTARGET }}`, `${{ env.PROFILE }}`)
-            - **DPI Filtering:** OpenAppFilter (`luci-app-appfilter` + `kmod-oaf`, flow offloading disabled)
-            - **Multi-WAN:** Native `nftables` `mwan3-nft` (`dl12345/mwan3`)
-            - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, `luci-app-qfirehose`
-            - **Wi-Fi:** Netgear A6210 (`kmod-mt76x2u` + `wpad-basic-mbedtls`), auto-AP `${{ inputs.wifi_ssid }}`
-          files: release_out/*
+      - name: Show ccache stats
+        if: always()
+        run: ccache
