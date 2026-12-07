@@ -33,13 +33,13 @@ on:
         required: false
         default: "25.12.2"
       oaf_source:
-        description: "OpenAppFilter source"
+        description: "OpenAppFilter source (use immortalwrt-feed for ImmortalWrt; upstream-latest for OpenWrt 25.12.6+)"
         type: choice
         required: true
-        default: "upstream-latest"
+        default: "immortalwrt-feed"
         options:
-          - upstream-latest
           - immortalwrt-feed
+          - upstream-latest
       wifi_ssid:
         description: "Default Auto-AP SSID"
         type: string
@@ -230,7 +230,7 @@ jobs:
           rm -rf tmp_qfirehose
           sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' package/luci-app-qfirehose/Makefile
 
-          # 3. OpenAppFilter (latest stable release from destan19/OpenAppFilter or ImmortalWrt feed)
+          # 3. OpenAppFilter (ImmortalWrt 25.12 feed or upstream destan19/OpenAppFilter)
           if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
             OAF_TAG="$(curl -fsSL \
               -H "Accept: application/vnd.github+json" \
@@ -440,71 +440,25 @@ jobs:
           sh -n files/etc/uci-defaults/95-auto-wifi-ap
           sh -n files/etc/uci-defaults/96-oaf-firewall-compat
 
-      - name: Stage CM4-only expand-root.sh
+      - name: Stage CM4-only expand-root.sh (manual run after first boot to prevent boot loops)
         if: inputs.device == 'cm4-waveshare'
         run: |
-          mkdir -p files/etc/uci-defaults
+          mkdir -p files/etc
           FOUND=0
           for i in 0 1 2 3 4 5 6 7 8; do
             curl -fsSL --connect-timeout 15 --max-time 20 -A "" \
               "https://openwrt.org/_export/code/docs/guide-user/advanced/expand_root?codeblock=${i}" \
               -o files/etc/expand-root.sh || continue
             if grep -q "70-rootpt-resize" files/etc/expand-root.sh && grep -q "80-rootfs-resize" files/etc/expand-root.sh; then
-              echo "Fetched official expand-root.sh from codeblock=${i}"
+              echo "Staged official /etc/expand-root.sh from codeblock=${i} (run manually via SSH after first boot)"
+              chmod +x files/etc/expand-root.sh
               FOUND=1
               break
             fi
           done
-
-          if [ "${FOUND}" -eq 1 ]; then
-            chmod +x files/etc/expand-root.sh
-            printf '%s\n' \
-              '#!/bin/sh' \
-              '[ -e /etc/rootpt-resize ] && exit 0' \
-              '. /etc/expand-root.sh' \
-              'sh /etc/uci-defaults/70-rootpt-resize' \
-              > files/etc/uci-defaults/60-setup-expand-root
-            chmod +x files/etc/uci-defaults/60-setup-expand-root
-            sh -n files/etc/uci-defaults/60-setup-expand-root
-          else
-            echo "Wiki fetch unavailable; using embedded CM4 SquashFS/f2fs resize scripts"
+          if [ "${FOUND}" -eq 0 ]; then
+            echo "WARNING: Could not fetch official expand-root.sh; skipping to keep first boot safe."
             rm -f files/etc/expand-root.sh
-
-            printf '%s\n' \
-              '#!/bin/sh' \
-              '[ -e /etc/rootpt-resize ] && exit 0' \
-              'ROOT_BLK="$(readlink -f /sys/dev/block/"$(awk '\''$9=="/dev/root"{print $3}'\'' /proc/self/mountinfo)")"' \
-              'ROOT_DISK="/dev/$(basename "$(dirname "${ROOT_BLK}")")"' \
-              'ROOT_PART="${ROOT_BLK##*[^0-9]}"' \
-              '[ -b "${ROOT_DISK}" ] && [ -n "${ROOT_PART}" ] || exit 0' \
-              'parted -f -s "${ROOT_DISK}" resizepart "${ROOT_PART}" 100%' \
-              'mount_root done' \
-              'touch /etc/rootpt-resize' \
-              'reboot' \
-              'exit 0' \
-              > files/etc/uci-defaults/70-rootpt-resize
-
-            printf '%s\n' \
-              '#!/bin/sh' \
-              '[ -e /etc/rootpt-resize ] && [ ! -e /etc/rootfs-resize ] || exit 0' \
-              'LOOP_DEV="$(awk '\''$5=="/overlay"{print $9}'\'' /proc/self/mountinfo)"' \
-              '[ -b "${LOOP_DEV}" ] || exit 0' \
-              'FS_TYPE="$(blkid -s TYPE -o value "${LOOP_DEV}")"' \
-              'mount -o remount,ro /overlay 2>/dev/null || true' \
-              'if [ "${FS_TYPE}" = "f2fs" ]; then' \
-              '  resize.f2fs -f "${LOOP_DEV}"' \
-              'else' \
-              '  resize2fs -f "${LOOP_DEV}"' \
-              'fi' \
-              'mount -o remount,rw /overlay 2>/dev/null || true' \
-              'touch /etc/rootfs-resize' \
-              'reboot' \
-              'exit 0' \
-              > files/etc/uci-defaults/80-rootfs-resize
-
-            chmod +x files/etc/uci-defaults/70-rootpt-resize files/etc/uci-defaults/80-rootfs-resize
-            sh -n files/etc/uci-defaults/70-rootpt-resize
-            sh -n files/etc/uci-defaults/80-rootfs-resize
           fi
 
       - name: Build firmware image with ImageBuilder
@@ -605,4 +559,5 @@ jobs:
             - **Multi-WAN:** Native `nftables` `mwan3-nft` (`dl12345/mwan3`)
             - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, native `qfirehose` + `luci-app-qfirehose`
             - **Wi-Fi:** Netgear A6210 (`kmod-mt76x2u` + `${{ env.WPAD_PKG }}`), auto-AP `${{ inputs.wifi_ssid }}`
+            - **CM4 Root Resize:** Staged at `/etc/expand-root.sh` — run `. /etc/expand-root.sh && sh /etc/uci-defaults/70-rootpt-resize` via SSH after first boot
           files: release_out/*
