@@ -84,7 +84,7 @@ jobs:
 
           # Resolve version: latest stable with SDK+IB available, or user-specified version
           if [ "${{ inputs.version_mode }}" = "latest" ]; then
-            CANDIDATES="$(curl -fsSL "https://downloads.${DISTRO}.org/releases/" \
+            CANDIDATES="$(curl -fsSL --connect-timeout 15 --max-time 30 --retry 3 "https://downloads.${DISTRO}.org/releases/" \
               | grep -oE 'href="[0-9]+\.[0-9]+\.[0-9]+/"' \
               | sed -E 's/^href="|\/"$//g' \
               | sort -Vr \
@@ -93,7 +93,7 @@ jobs:
             RESOLVED_VERSION=""
             for v in ${CANDIDATES}; do
               SUMS_URL="https://downloads.${DISTRO}.org/releases/${v}/targets/${TARGET}/${SUBTARGET}/sha256sums"
-              if SUMS="$(curl -fsSL "${SUMS_URL}" 2>/dev/null)"; then
+              if SUMS="$(curl -fsSL --connect-timeout 15 --max-time 30 "${SUMS_URL}" 2>/dev/null)"; then
                 if echo "${SUMS}" | grep -qE "${DISTRO}-sdk-" && echo "${SUMS}" | grep -qE "${DISTRO}-imagebuilder-"; then
                   RESOLVED_VERSION="${v}"
                   break
@@ -123,10 +123,18 @@ jobs:
             libssl-dev patch pkgconf python3 python3-setuptools rsync \
             unzip wget xsltproc zlib1g-dev zstd
 
-      - name: Download and extract SDK & ImageBuilder
+      - name: Restore cached SDK & ImageBuilder tarballs
+        id: cache-sdk-ib
+        uses: actions/cache/restore@v4
+        with:
+          path: downloads_cache
+          key: sdk-ib-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}
+
+      - name: Download, verify, and extract SDK & ImageBuilder
         run: |
+          mkdir -p downloads_cache sdk ib
           BASE="https://downloads.${{ env.DISTRO }}.org/releases/${{ env.VERSION }}/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}"
-          SUMS="$(curl -fsSL "${BASE}/sha256sums")"
+          SUMS="$(curl -fsSL --connect-timeout 15 --max-time 30 --retry 3 "${BASE}/sha256sums")"
 
           SDK_FILE="$(echo "${SUMS}" | grep -oE "${{ env.DISTRO }}-sdk-[^ ]+\.tar\.(zst|xz)" | head -n1)"
           IB_FILE="$(echo "${SUMS}" | grep -oE "${{ env.DISTRO }}-imagebuilder-[^ ]+\.tar\.(zst|xz)" | head -n1)"
@@ -134,14 +142,61 @@ jobs:
           test -n "${SDK_FILE}" || { echo "SDK archive not found at ${BASE}"; exit 1; }
           test -n "${IB_FILE}" || { echo "ImageBuilder archive not found at ${BASE}"; exit 1; }
 
-          curl -fLO "${BASE}/${SDK_FILE}" &
-          curl -fLO "${BASE}/${IB_FILE}" &
-          wait
+          if [ "${{ env.DISTRO }}" = "openwrt" ]; then
+            MIRRORS="https://openwrt.pixeldeck.net https://downloads.openwrt.org"
+          else
+            MIRRORS="https://downloads.immortalwrt.org"
+          fi
 
-          mkdir -p sdk ib
-          tar -xf "${SDK_FILE}" -C sdk --strip-components=1
-          tar -xf "${IB_FILE}" -C ib --strip-components=1
-          rm -f "${SDK_FILE}" "${IB_FILE}"
+          download_file() {
+            local FILE="$1"
+            local EXPECTED_SHA ACTUAL_SHA HOST URL
+            EXPECTED_SHA="$(echo "${SUMS}" | awk -v f="${FILE}" '$2 == "*"f || $2 == f {print $1; exit}')"
+
+            if [ -f "downloads_cache/${FILE}" ] && [ -n "${EXPECTED_SHA}" ]; then
+              ACTUAL_SHA="$(sha256sum "downloads_cache/${FILE}" | awk '{print $1}')"
+              if [ "${ACTUAL_SHA}" = "${EXPECTED_SHA}" ]; then
+                echo "Using verified cached tarball: ${FILE}"
+                return 0
+              fi
+              echo "Cached ${FILE} checksum mismatch; re-downloading..."
+              rm -f "downloads_cache/${FILE}"
+            fi
+
+            for HOST in ${MIRRORS}; do
+              URL="${HOST}/releases/${{ env.VERSION }}/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}/${FILE}"
+              echo "Downloading ${FILE} from ${HOST}..."
+              if curl -fL --no-progress-meter --connect-timeout 15 --speed-limit 50000 --speed-time 30 --retry 2 --retry-delay 5 \
+                "${URL}" -o "downloads_cache/${FILE}"; then
+                if [ -z "${EXPECTED_SHA}" ] || [ "$(sha256sum "downloads_cache/${FILE}" | awk '{print $1}')" = "${EXPECTED_SHA}" ]; then
+                  echo "Downloaded and verified ${FILE}"
+                  return 0
+                fi
+                echo "Checksum mismatch from ${HOST}; trying next mirror..."
+              else
+                echo "Download stalled or failed from ${HOST}; trying next mirror..."
+              fi
+              rm -f "downloads_cache/${FILE}"
+            done
+
+            echo "ERROR: Failed to download ${FILE} from all mirrors"
+            return 1
+          }
+
+          download_file "${SDK_FILE}"
+          download_file "${IB_FILE}"
+
+          echo "Extracting ${SDK_FILE} and ${IB_FILE}..."
+          tar -xf "downloads_cache/${SDK_FILE}" -C sdk --strip-components=1
+          tar -xf "downloads_cache/${IB_FILE}" -C ib --strip-components=1
+
+      - name: Save SDK & ImageBuilder tarballs to cache
+        if: steps.cache-sdk-ib.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: downloads_cache
+          key: sdk-ib-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}
 
       - name: Compile custom packages in SDK (mwan3-nft, QFirehose, and OpenAppFilter)
         working-directory: sdk
@@ -327,7 +382,7 @@ jobs:
             | jq -r '.assets[] | select(.name | test("^luci-app-5gmodem-[0-9].*\\.apk$")) | .browser_download_url' \
             | head -n1)"
           test -n "${APK_URL}" || { echo "luci-app-5gmodem APK not found"; exit 1; }
-          curl -fL --retry 3 "${APK_URL}" -o "ib/packages/$(basename "${APK_URL}")"
+          curl -fL --no-progress-meter --retry 3 "${APK_URL}" -o "ib/packages/$(basename "${APK_URL}")"
 
           echo "=== Staged local APKs ==="
           ls -lh ib/packages/
@@ -391,7 +446,8 @@ jobs:
           mkdir -p files/etc/uci-defaults
           FOUND=0
           for i in 0 1 2 3 4 5 6 7 8; do
-            curl -fsSL -A "" "https://openwrt.org/_export/code/docs/guide-user/advanced/expand_root?codeblock=${i}" \
+            curl -fsSL --connect-timeout 15 --max-time 20 -A "" \
+              "https://openwrt.org/_export/code/docs/guide-user/advanced/expand_root?codeblock=${i}" \
               -o files/etc/expand-root.sh || continue
             if grep -q "70-rootpt-resize" files/etc/expand-root.sh && grep -q "80-rootfs-resize" files/etc/expand-root.sh; then
               echo "Fetched official expand-root.sh from codeblock=${i}"
