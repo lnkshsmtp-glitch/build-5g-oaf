@@ -145,6 +145,8 @@ jobs:
 
       - name: Compile custom packages in SDK (mwan3-nft, QFirehose, and OpenAppFilter)
         working-directory: sdk
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Update SDK feeds and drop stock iptables mwan3 (and feed OAF when building upstream)
           ./scripts/feeds update base packages luci
@@ -156,12 +158,13 @@ jobs:
           ./scripts/feeds install -a
 
           # 1. Native nftables mwan3 + LuCI UI (dl12345)
+          # Clone LuCI UI into package/luci-app-mwan3 so luci.mk names the APK 'luci-app-mwan3'
           git clone --depth 1 https://github.com/dl12345/mwan3.git package/mwan3-nft
           sed -i 's/libnetfilter_conntrack/libnetfilter-conntrack/g' package/mwan3-nft/Makefile
           sed -i 's/^PKG_RELEASE:=.*/PKG_RELEASE:=99/' package/mwan3-nft/Makefile
 
-          git clone --depth 1 https://github.com/dl12345/luci-app-mwan3.git package/luci-app-mwan3-nft
-          LUCI_MWAN3_DIR="$(dirname "$(find package/luci-app-mwan3-nft -maxdepth 3 -name Makefile | head -n1)")"
+          git clone --depth 1 https://github.com/dl12345/luci-app-mwan3.git package/luci-app-mwan3
+          LUCI_MWAN3_DIR="$(dirname "$(find package/luci-app-mwan3 -maxdepth 3 -name Makefile | head -n1)")"
           sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' "${LUCI_MWAN3_DIR}/Makefile"
           grep -q '^PKG_VERSION:=' "${LUCI_MWAN3_DIR}/Makefile" || \
             sed -i '/include .*luci\.mk/i PKG_VERSION:=26.999.3.6' "${LUCI_MWAN3_DIR}/Makefile"
@@ -175,7 +178,10 @@ jobs:
 
           # 3. OpenAppFilter (either latest stable release from destan19/OpenAppFilter or ImmortalWrt feed)
           if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
-            OAF_TAG="$(curl -fsSL https://api.github.com/repos/destan19/OpenAppFilter/releases/latest \
+            OAF_TAG="$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              https://api.github.com/repos/destan19/OpenAppFilter/releases/latest \
               | jq -r '.tag_name // empty' 2>/dev/null || true)"
             if [ -z "${OAF_TAG}" ]; then
               OAF_TAG="$(git ls-remote --tags --refs https://github.com/destan19/OpenAppFilter.git \
@@ -303,6 +309,8 @@ jobs:
           fi
 
       - name: Stage custom APKs into ImageBuilder
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p ib/packages
 
@@ -319,8 +327,11 @@ jobs:
             -name 'luci-app-appfilter-*.apk' \
           \) -exec cp -v {} ib/packages/ \;
 
-          # Download latest luci-app-5gmodem APK directly from GitHub Releases
-          APK_URL="$(curl -fsSL https://api.github.com/repos/fildunsky/luci-app-5gmodem/releases/latest \
+          # Download latest luci-app-5gmodem APK using authenticated GitHub API (avoids 403 rate limit)
+          APK_URL="$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            https://api.github.com/repos/fildunsky/luci-app-5gmodem/releases/latest \
             | jq -r '.assets[] | select(.name | test("^luci-app-5gmodem-[0-9].*\\.apk$")) | .browser_download_url' \
             | head -n1)"
           test -n "${APK_URL}" || { echo "luci-app-5gmodem APK not found"; exit 1; }
@@ -430,17 +441,4 @@ jobs:
           else
             resize2fs -f "${LOOP_DEV}"
           fi
-          mount -o remount,rw /overlay 2>/dev/null || true
-          touch /etc/rootfs-resize
-          reboot
-          exit 0
-          EOF
-            chmod +x files/etc/uci-defaults/70-rootpt-resize files/etc/uci-defaults/80-rootfs-resize
-          fi
-
-      - name: Build firmware image with ImageBuilder
-        working-directory: ib
-        run: |
-          if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
-            OAF_PKGS="kmod-oaf luci-app-oaf"
-            ls packages
+        
