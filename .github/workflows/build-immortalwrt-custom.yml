@@ -33,13 +33,14 @@ on:
         required: false
         default: "25.12.2"
       oaf_source:
-        description: "OpenAppFilter source (use immortalwrt-feed for ImmortalWrt; upstream-latest for OpenWrt 25.12.6+)"
+        description: "OpenAppFilter source (upstream-main = v7.0.2 + latest kernel fixes)"
         type: choice
         required: true
-        default: "immortalwrt-feed"
+        default: "upstream-main"
         options:
-          - immortalwrt-feed
+          - upstream-main
           - upstream-latest
+          - immortalwrt-feed
       wifi_ssid:
         description: "Default Auto-AP SSID"
         type: string
@@ -206,7 +207,7 @@ jobs:
           # Update SDK feeds and drop stock iptables mwan3 (and feed OAF when building upstream)
           ./scripts/feeds update base packages luci
           rm -rf feeds/packages/net/mwan3 feeds/luci/applications/luci-app-mwan3
-          if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
+          if [ "${{ inputs.oaf_source }}" != "immortalwrt-feed" ]; then
             rm -rf feeds/packages/net/open-app-filter feeds/luci/applications/luci-app-appfilter
           fi
           ./scripts/feeds update -i
@@ -230,27 +231,36 @@ jobs:
           rm -rf tmp_qfirehose
           sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' package/luci-app-qfirehose/Makefile
 
-          # 3. OpenAppFilter (ImmortalWrt 25.12 feed or upstream destan19/OpenAppFilter)
-          if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
-            OAF_TAG="$(curl -fsSL \
-              -H "Accept: application/vnd.github+json" \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              https://api.github.com/repos/destan19/OpenAppFilter/releases/latest \
-              | jq -r '.tag_name // empty' 2>/dev/null || true)"
-            if [ -z "${OAF_TAG}" ]; then
-              OAF_TAG="$(git ls-remote --tags --refs https://github.com/destan19/OpenAppFilter.git \
-                | awk -F/ '{print $NF}' \
-                | grep -E '^v?[0-9]+\.[0-9]+' \
-                | sort -V | tail -n1)"
+          # 3. OpenAppFilter (upstream-main, upstream-latest tag, or ImmortalWrt feed)
+          if [ "${{ inputs.oaf_source }}" != "immortalwrt-feed" ]; then
+            if [ "${{ inputs.oaf_source }}" = "upstream-main" ]; then
+              git clone --depth 1 https://github.com/destan19/OpenAppFilter.git tmp_oaf
+              OAF_SHA="$(git -C tmp_oaf rev-parse --short HEAD)"
+              OAF_TAG="main-${OAF_SHA}"
+              OAF_VER_CLEAN="7.0.99"
+              echo "Cloning upstream destan19/OpenAppFilter default branch (${OAF_TAG})"
+            else
+              OAF_TAG="$(curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                https://api.github.com/repos/destan19/OpenAppFilter/releases/latest \
+                | jq -r '.tag_name // empty' 2>/dev/null || true)"
+              if [ -z "${OAF_TAG}" ]; then
+                OAF_TAG="$(git ls-remote --tags --refs https://github.com/destan19/OpenAppFilter.git \
+                  | awk -F/ '{print $NF}' \
+                  | grep -E '^(oaf-)?v?[0-9]+\.[0-9]+' \
+                  | sort -V | tail -n1)"
+              fi
+              echo "Cloning upstream destan19/OpenAppFilter tag: ${OAF_TAG:-default-branch}"
+              if [ -n "${OAF_TAG}" ]; then
+                git clone --depth 1 -b "${OAF_TAG}" https://github.com/destan19/OpenAppFilter.git tmp_oaf
+              else
+                git clone --depth 1 https://github.com/destan19/OpenAppFilter.git tmp_oaf
+              fi
+              OAF_VER_CLEAN="$(echo "${OAF_TAG:-7.0.2}" | sed -E 's/^[^0-9]*//; s/[^0-9.].*$//')"
+              test -n "${OAF_VER_CLEAN}" || OAF_VER_CLEAN="7.0.2"
             fi
             echo "OAF_TAG=${OAF_TAG:-default-branch}" >> "$GITHUB_ENV"
-            echo "Cloning upstream destan19/OpenAppFilter tag: ${OAF_TAG:-default-branch}"
-
-            if [ -n "${OAF_TAG}" ]; then
-              git clone --depth 1 -b "${OAF_TAG}" https://github.com/destan19/OpenAppFilter.git tmp_oaf
-            else
-              git clone --depth 1 https://github.com/destan19/OpenAppFilter.git tmp_oaf
-            fi
 
             mv tmp_oaf/oaf package/oaf
             mv tmp_oaf/open-app-filter package/open-app-filter
@@ -258,9 +268,6 @@ jobs:
             rm -rf tmp_oaf
 
             sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' package/luci-app-oaf/Makefile
-
-            OAF_VER_CLEAN="$(echo "${OAF_TAG:-6.0.0}" | sed -E 's/^[^0-9]*//; s/[^0-9.].*$//')"
-            test -n "${OAF_VER_CLEAN}" || OAF_VER_CLEAN="6.0.0"
 
             OAF_VER_CLEAN="${OAF_VER_CLEAN}" python3 -c 'import sys,textwrap; exec(textwrap.dedent(sys.argv[1]))' '
               import os, re
@@ -346,7 +353,7 @@ jobs:
           build_pkg "package/mwan3-nft"
           build_pkg "${LUCI_MWAN3_DIR}"
 
-          if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
+          if [ "${{ inputs.oaf_source }}" != "immortalwrt-feed" ]; then
             build_pkg "package/oaf"
             build_pkg "package/open-app-filter"
             build_pkg "package/luci-app-oaf"
@@ -388,7 +395,7 @@ jobs:
           ls -lh ib/packages/
 
           REQUIRED_APKS="qfirehose luci-app-qfirehose mwan3 luci-app-mwan3 luci-app-5gmodem"
-          if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
+          if [ "${{ inputs.oaf_source }}" != "immortalwrt-feed" ]; then
             REQUIRED_APKS="${REQUIRED_APKS} kmod-oaf luci-app-oaf"
           elif [ "${{ env.DISTRO }}" = "openwrt" ]; then
             REQUIRED_APKS="${REQUIRED_APKS} kmod-oaf luci-app-appfilter"
@@ -464,7 +471,7 @@ jobs:
       - name: Build firmware image with ImageBuilder
         working-directory: ib
         run: |
-          if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
+          if [ "${{ inputs.oaf_source }}" != "immortalwrt-feed" ]; then
             OAF_PKGS="kmod-oaf luci-app-oaf"
             ls packages/appfilter-*.apk >/dev/null 2>&1 && OAF_PKGS="${OAF_PKGS} appfilter"
             ls packages/open-app-filter-*.apk >/dev/null 2>&1 && OAF_PKGS="${OAF_PKGS} open-app-filter"
@@ -519,7 +526,7 @@ jobs:
             exit 1
           }
           grep -q '^kmod-oaf ' "${MANIFEST}" || { echo "ERROR: kmod-oaf missing from manifest"; exit 1; }
-          if [ "${{ inputs.oaf_source }}" = "upstream-latest" ]; then
+          if [ "${{ inputs.oaf_source }}" != "immortalwrt-feed" ]; then
             EXPECTED_OAF_VER="$(basename "$(ls packages/kmod-oaf-*.apk | head -n1)" .apk | sed 's/^kmod-oaf-//')"
             grep -qF "kmod-oaf - ${EXPECTED_OAF_VER}" "${MANIFEST}" || {
               echo "ERROR: Expected upstream kmod-oaf (${EXPECTED_OAF_VER}) in manifest, got:"
