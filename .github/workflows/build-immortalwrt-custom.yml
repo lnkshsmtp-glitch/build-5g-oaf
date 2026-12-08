@@ -211,9 +211,9 @@ jobs:
             sdk/dl
             sdk/staging_dir/target-*
             sdk/staging_dir/hostpkg
-          key: sdk-deps-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ inputs.oaf_source }}
+          key: sdk-deps-v2-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ inputs.oaf_source }}
           restore-keys: |
-            sdk-deps-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-
+            sdk-deps-v2-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-
 
       - name: Try downloading prebuilt mwan3-nft APKs from GitHub Releases
         env:
@@ -247,7 +247,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Update only required feeds and install ONLY needed dependencies (avoids 2000+ pkg bloat)
+          # Update only required feeds and install ONLY needed dependencies
           ./scripts/feeds update base packages luci
           rm -rf feeds/packages/net/mwan3 feeds/luci/applications/luci-app-mwan3
           if [ "${{ inputs.oaf_source }}" != "immortalwrt-feed" ]; then
@@ -383,13 +383,26 @@ jobs:
             echo "OAF_TAG=immortalwrt-feed" >> "$GITHUB_ENV"
           fi
 
-          # Disable CONFIG_ALL* so SDK does not parse/build unrelated packages
+          # Disable CONFIG_ALL* but EXPLICITLY enable our target custom packages as =m
           printf '%s\n' \
             '# CONFIG_ALL is not set' \
             '# CONFIG_ALL_KMODS is not set' \
             '# CONFIG_ALL_NONSHARED is not set' \
+            'CONFIG_PACKAGE_qfirehose=m' \
+            'CONFIG_PACKAGE_luci-app-qfirehose=m' \
+            'CONFIG_PACKAGE_mwan3=m' \
+            'CONFIG_PACKAGE_luci-app-mwan3=m' \
+            'CONFIG_PACKAGE_luci-app-mwan3-nft=m' \
+            'CONFIG_PACKAGE_kmod-oaf=m' \
+            'CONFIG_PACKAGE_appfilter=m' \
+            'CONFIG_PACKAGE_open-app-filter=m' \
+            'CONFIG_PACKAGE_luci-app-oaf=m' \
+            'CONFIG_PACKAGE_luci-app-appfilter=m' \
             > .config
           make defconfig
+
+          echo "=== Enabled custom packages in SDK .config ==="
+          grep -E '^CONFIG_PACKAGE_(qfirehose|luci-app-qfirehose|mwan3|luci-app-mwan3|luci-app-mwan3-nft|kmod-oaf|appfilter|open-app-filter|luci-app-oaf|luci-app-appfilter)=' .config
 
           build_pkg() {
             local target="$1"
@@ -428,7 +441,7 @@ jobs:
             sdk/dl
             sdk/staging_dir/target-*
             sdk/staging_dir/hostpkg
-          key: sdk-deps-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ inputs.oaf_source }}
+          key: sdk-deps-v2-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ inputs.oaf_source }}
 
       - name: Stage custom APKs into ImageBuilder
         env:
@@ -582,7 +595,6 @@ jobs:
 
           # 4. Dynamic hotplug hook: whenever luci-app-5gmodem creates/brings up modem*,
           #    auto-assign unique metric, add to wan firewall zone, and enable in mwan3
-          #    (uses function + return so sourcing by /sbin/hotplug-call never aborts mwan3)
           printf '%s\n' \
             '#!/bin/sh' \
             '_mwan3_5gmodem_hook() {' \
@@ -661,7 +673,6 @@ jobs:
           done
 
           if [ "${FOUND}" -eq 1 ] && [ "${{ inputs.auto_expand_root }}" = "true" ]; then
-            # Generate 70-rootpt-resize and 80-rootfs-resize directly into files/etc/uci-defaults at build time
             sed -E 's|(>>? )/etc/|\1files/etc/|g' files/etc/expand-root.sh > /tmp/gen-expand-root.sh
             sh /tmp/gen-expand-root.sh
             rm -f /tmp/gen-expand-root.sh
@@ -697,76 +708,3 @@ jobs:
           echo "LUCI_MWAN3_PKG=${LUCI_MWAN3_PKG}" >> "$GITHUB_ENV"
 
           PKGS="luci luci-compat luci-app-ttyd nano curl unzip \
-            ${OAF_PKGS} \
-            mwan3 ${LUCI_MWAN3_PKG} \
-            modemmanager luci-app-5gmodem qfirehose luci-app-qfirehose \
-            usbutils usb-modeswitch kmod-usb-serial-option \
-            kmod-usb-net-cdc-mbim kmod-usb-net-qmi-wwan kmod-usbmon \
-            sms-tool picocom \
-            kmod-mt76x2u ${{ env.WPAD_PKG }}"
-
-          if [ "${{ inputs.device }}" = "cm4-waveshare" ]; then
-            PKGS="${PKGS} kmod-usb-net-rtl8152 parted losetup resize2fs blkid e2fsprogs f2fs-tools"
-          fi
-
-          make image \
-            PROFILE="${{ env.PROFILE }}" \
-            FILES="${GITHUB_WORKSPACE}/files" \
-            PACKAGES="${PKGS}"
-
-      - name: Verify built package manifest
-        working-directory: ib
-        run: |
-          MANIFEST="$(ls bin/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}/*.manifest | head -n1)"
-
-          echo "=== Key packages in ${MANIFEST} ==="
-          grep -E "^(mwan3|luci-app-mwan3|luci-app-mwan3-nft|kmod-oaf|appfilter|open-app-filter|luci-app-oaf|luci-app-appfilter|qfirehose|luci-app-qfirehose|luci-app-5gmodem|kmod-mt76x2u|${{ env.WPAD_PKG }}) " "${MANIFEST}"
-
-          grep -qE '^mwan3 - 3\.' "${MANIFEST}" || {
-            echo "ERROR: Expected mwan3 3.x (nftables) in manifest, got:"
-            grep '^mwan3 ' "${MANIFEST}" || true
-            exit 1
-          }
-          grep -q '^kmod-oaf ' "${MANIFEST}" || { echo "ERROR: kmod-oaf missing from manifest"; exit 1; }
-          if [ "${{ inputs.oaf_source }}" != "immortalwrt-feed" ]; then
-            EXPECTED_OAF_VER="$(basename "$(ls packages/kmod-oaf-*.apk | head -n1)" .apk | sed 's/^kmod-oaf-//')"
-            grep -qF "kmod-oaf - ${EXPECTED_OAF_VER}" "${MANIFEST}" || {
-              echo "ERROR: Expected upstream kmod-oaf (${EXPECTED_OAF_VER}) in manifest, got:"
-              grep '^kmod-oaf ' "${MANIFEST}" || true
-              exit 1
-            }
-          fi
-          grep -q '^qfirehose ' "${MANIFEST}" || { echo "ERROR: qfirehose missing from manifest"; exit 1; }
-          grep -q '^luci-app-5gmodem ' "${MANIFEST}" || { echo "ERROR: luci-app-5gmodem missing from manifest"; exit 1; }
-
-      - name: Upload SDK error log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sdk-error-log-${{ env.DISTRO }}-${{ inputs.device }}
-          path: sdk_error.log
-          if-no-files-found: ignore
-
-      - name: Prepare release artifacts
-        working-directory: ib
-        run: |
-          mkdir -p "${GITHUB_WORKSPACE}/release_out"
-          OUT_DIR="bin/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}"
-          cp ${OUT_DIR}/${{ env.ARTIFACT_GLOB }} "${GITHUB_WORKSPACE}/release_out/"
-          cp ${OUT_DIR}/*.manifest "${GITHUB_WORKSPACE}/release_out/"
-          cp ${OUT_DIR}/sha256sums "${GITHUB_WORKSPACE}/release_out/${{ env.DISTRO }}-${{ inputs.device }}-sha256sums.txt"
-
-      - name: Publish firmware to GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: "${{ env.DISTRO }}-${{ env.VERSION }}-${{ inputs.device }}-b${{ github.run_number }}"
-          name: "${{ env.DISTRO }} ${{ env.VERSION }} ${{ inputs.device }} (Build #${{ github.run_number }})"
-          body: |
-            - **Distro / Version:** `${{ env.DISTRO }}` `${{ env.VERSION }}` (`${{ inputs.version_mode }}`)
-            - **Target:** `${{ inputs.device }}` (`${{ env.TARGET }}/${{ env.SUBTARGET }}`, `${{ env.PROFILE }}`)
-            - **DPI Filtering:** OpenAppFilter `${{ env.OAF_TAG }}` (`${{ inputs.oaf_source }}`, flow offloading disabled)
-            - **Multi-WAN:** Native `nftables` `mwan3-nft` — `wan` (metric 10) + `modem` (auto-metric 20 via hotplug) enabled; `wan6`/`wanb`/`wanb6` disabled
-            - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, native `qfirehose` + `luci-app-qfirehose`
-            - **Wi-Fi:** Netgear A6210 (`kmod-mt76x2u` + `${{ env.WPAD_PKG }}`), auto-AP `${{ inputs.wifi_ssid }}`
-            - **CM4 Root Resize:** `auto_expand_root=${{ inputs.auto_expand_root }}` (official `70-rootpt-resize` / `80-rootfs-resize`)
-          files: release_out/*
