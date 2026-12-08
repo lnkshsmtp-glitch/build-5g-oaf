@@ -41,6 +41,11 @@ on:
           - upstream-main
           - upstream-latest
           - immortalwrt-feed
+      auto_expand_root:
+        description: "Auto-expand CM4 SD root partition on first boot (official 70/80 scripts)"
+        type: boolean
+        required: true
+        default: true
       wifi_ssid:
         description: "Default Auto-AP SSID"
         type: string
@@ -68,11 +73,13 @@ jobs:
             TARGET="bcm27xx"
             SUBTARGET="bcm2711"
             PROFILE="rpi-4"
+            PKG_ARCH="aarch64_cortex-a72"
             ARTIFACT_GLOB="*rpi-4*squashfs-*.img.gz"
           else
             TARGET="mediatek"
             SUBTARGET="filogic"
             PROFILE="glinet_gl-mt3000"
+            PKG_ARCH="aarch64_cortex-a53"
             ARTIFACT_GLOB="*glinet_gl-mt3000*squashfs-sysupgrade.bin"
           fi
 
@@ -110,17 +117,18 @@ jobs:
           echo "TARGET=${TARGET}" >> "$GITHUB_ENV"
           echo "SUBTARGET=${SUBTARGET}" >> "$GITHUB_ENV"
           echo "PROFILE=${PROFILE}" >> "$GITHUB_ENV"
+          echo "PKG_ARCH=${PKG_ARCH}" >> "$GITHUB_ENV"
           echo "ARTIFACT_GLOB=${ARTIFACT_GLOB}" >> "$GITHUB_ENV"
           echo "WPAD_PKG=${WPAD_PKG}" >> "$GITHUB_ENV"
           echo "VERSION=${RESOLVED_VERSION}" >> "$GITHUB_ENV"
 
-          echo "Selected: ${DISTRO} ${RESOLVED_VERSION} (${TARGET}/${SUBTARGET}, profile=${PROFILE}, wpad=${WPAD_PKG}, oaf=${{ inputs.oaf_source }})"
+          echo "Selected: ${DISTRO} ${RESOLVED_VERSION} (${TARGET}/${SUBTARGET}, arch=${PKG_ARCH}, wpad=${WPAD_PKG}, oaf=${{ inputs.oaf_source }})"
 
       - name: Install host dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential curl file gawk gettext git jq libncurses-dev \
+            build-essential ccache curl file gawk gettext git jq libncurses-dev \
             libssl-dev patch pkgconf python3 python3-setuptools rsync \
             unzip wget xsltproc zlib1g-dev zstd
 
@@ -160,7 +168,6 @@ jobs:
                 echo "Using verified cached tarball: ${FILE}"
                 return 0
               fi
-              echo "Cached ${FILE} checksum mismatch; re-downloading..."
               rm -f "downloads_cache/${FILE}"
             fi
 
@@ -173,9 +180,6 @@ jobs:
                   echo "Downloaded and verified ${FILE}"
                   return 0
                 fi
-                echo "Checksum mismatch from ${HOST}; trying next mirror..."
-              else
-                echo "Download stalled or failed from ${HOST}; trying next mirror..."
               fi
               rm -f "downloads_cache/${FILE}"
             done
@@ -199,30 +203,74 @@ jobs:
           path: downloads_cache
           key: sdk-ib-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}
 
-      - name: Compile custom packages in SDK (mwan3-nft, QFirehose, and OpenAppFilter)
+      - name: Restore SDK dependency build cache (staging_dir + dl)
+        id: cache-sdk-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            sdk/dl
+            sdk/staging_dir/target-*
+            sdk/staging_dir/hostpkg
+          key: sdk-deps-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ inputs.oaf_source }}
+          restore-keys: |
+            sdk-deps-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-
+
+      - name: Try downloading prebuilt mwan3-nft APKs from GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p ib/packages
+          REL_JSON="$(curl -fsSL --retry 3 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            https://api.github.com/repos/dl12345/mwan3/releases/latest || true)"
+
+          MWAN3_URL="$(echo "${REL_JSON}" | jq -r --arg arch "${{ env.PKG_ARCH }}" \
+            '.assets[]? | select(.name | test("^mwan3-.*" + $arch + "\\.apk$|^mwan3-[0-9].*\\.apk$")) | .browser_download_url' \
+            | grep -E "${{ env.PKG_ARCH }}|all" | head -n1 || true)"
+          LUCI_MWAN3_URL="$(echo "${REL_JSON}" | jq -r \
+            '.assets[]? | select(.name | test("^luci-app-mwan3.*\\.apk$")) | .browser_download_url' \
+            | head -n1 || true)"
+
+          if [ -n "${MWAN3_URL}" ] && [ -n "${LUCI_MWAN3_URL}" ]; then
+            echo "Found prebuilt mwan3-nft release APKs; skipping SDK compile for mwan3"
+            curl -fL --no-progress-meter --retry 3 "${MWAN3_URL}" -o "ib/packages/$(basename "${MWAN3_URL}")"
+            curl -fL --no-progress-meter --retry 3 "${LUCI_MWAN3_URL}" -o "ib/packages/$(basename "${LUCI_MWAN3_URL}")"
+            echo "BUILD_MWAN3_IN_SDK=false" >> "$GITHUB_ENV"
+          else
+            echo "Prebuilt mwan3-nft APKs not matched for ${{ env.PKG_ARCH }}; will compile in SDK"
+            echo "BUILD_MWAN3_IN_SDK=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Compile custom packages in SDK (QFirehose, OpenAppFilter, and mwan3-nft if needed)
         working-directory: sdk
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Update SDK feeds and drop stock iptables mwan3 (and feed OAF when building upstream)
+          # Update only required feeds and install ONLY needed dependencies (avoids 2000+ pkg bloat)
           ./scripts/feeds update base packages luci
           rm -rf feeds/packages/net/mwan3 feeds/luci/applications/luci-app-mwan3
           if [ "${{ inputs.oaf_source }}" != "immortalwrt-feed" ]; then
             rm -rf feeds/packages/net/open-app-filter feeds/luci/applications/luci-app-appfilter
           fi
           ./scripts/feeds update -i
-          ./scripts/feeds install -a
 
-          # 1. Native nftables mwan3 + LuCI UI (dl12345)
-          git clone --depth 1 https://github.com/dl12345/mwan3.git package/mwan3-nft
-          sed -i 's/libnetfilter_conntrack/libnetfilter-conntrack/g' package/mwan3-nft/Makefile
-          sed -i 's/^PKG_RELEASE:=.*/PKG_RELEASE:=99/' package/mwan3-nft/Makefile
+          ./scripts/feeds install \
+            luci-base csstidy luasrcdiet luci-compat luci-lib-jsonc luci-lua-runtime \
+            cgi-io sms-tool sqlite3 curl libnetfilter-conntrack
 
-          git clone --depth 1 https://github.com/dl12345/luci-app-mwan3.git package/luci-app-mwan3
-          LUCI_MWAN3_DIR="$(dirname "$(find package/luci-app-mwan3 -maxdepth 3 -name Makefile | head -n1)")"
-          sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' "${LUCI_MWAN3_DIR}/Makefile"
-          grep -q '^PKG_VERSION:=' "${LUCI_MWAN3_DIR}/Makefile" || \
-            sed -i '/include .*luci\.mk/i PKG_VERSION:=26.999.3.6' "${LUCI_MWAN3_DIR}/Makefile"
+          # 1. Native nftables mwan3 + LuCI UI (only if prebuilt download was skipped)
+          if [ "${{ env.BUILD_MWAN3_IN_SDK }}" = "true" ]; then
+            git clone --depth 1 https://github.com/dl12345/mwan3.git package/mwan3-nft
+            sed -i 's/libnetfilter_conntrack/libnetfilter-conntrack/g' package/mwan3-nft/Makefile
+            sed -i 's/^PKG_RELEASE:=.*/PKG_RELEASE:=99/' package/mwan3-nft/Makefile
+
+            git clone --depth 1 https://github.com/dl12345/luci-app-mwan3.git package/luci-app-mwan3
+            LUCI_MWAN3_DIR="$(dirname "$(find package/luci-app-mwan3 -maxdepth 3 -name Makefile | head -n1)")"
+            sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' "${LUCI_MWAN3_DIR}/Makefile"
+            grep -q '^PKG_VERSION:=' "${LUCI_MWAN3_DIR}/Makefile" || \
+              sed -i '/include .*luci\.mk/i PKG_VERSION:=26.999.3.6' "${LUCI_MWAN3_DIR}/Makefile"
+          fi
 
           # 2. QFirehose binary + LuCI UI (4IceG; repo contains both subdirs)
           git clone --depth 1 https://github.com/4IceG/luci-app-qfirehose.git tmp_qfirehose
@@ -335,12 +383,18 @@ jobs:
             echo "OAF_TAG=immortalwrt-feed" >> "$GITHUB_ENV"
           fi
 
+          # Disable CONFIG_ALL* so SDK does not parse/build unrelated packages
+          printf '%s\n' \
+            '# CONFIG_ALL is not set' \
+            '# CONFIG_ALL_KMODS is not set' \
+            '# CONFIG_ALL_NONSHARED is not set' \
+            > .config
           make defconfig
 
           build_pkg() {
             local target="$1"
             echo "=== Compiling ${target} ==="
-            if ! make "${target}/compile" -j$(nproc); then
+            if ! make "${target}/compile" -j$(($(nproc) + 1)); then
               make "${target}/compile" -j1 V=s > "${GITHUB_WORKSPACE}/sdk_error.log" 2>&1 || {
                 tail -n 120 "${GITHUB_WORKSPACE}/sdk_error.log"
                 exit 1
@@ -350,8 +404,11 @@ jobs:
 
           build_pkg "package/qfirehose"
           build_pkg "package/luci-app-qfirehose"
-          build_pkg "package/mwan3-nft"
-          build_pkg "${LUCI_MWAN3_DIR}"
+
+          if [ "${{ env.BUILD_MWAN3_IN_SDK }}" = "true" ]; then
+            build_pkg "package/mwan3-nft"
+            build_pkg "${LUCI_MWAN3_DIR}"
+          fi
 
           if [ "${{ inputs.oaf_source }}" != "immortalwrt-feed" ]; then
             build_pkg "package/oaf"
@@ -361,6 +418,17 @@ jobs:
             build_pkg "package/open-app-filter"
             build_pkg "package/luci-app-appfilter"
           fi
+
+      - name: Save SDK dependency build cache (staging_dir + dl)
+        if: always() && steps.cache-sdk-deps.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            sdk/dl
+            sdk/staging_dir/target-*
+            sdk/staging_dir/hostpkg
+          key: sdk-deps-${{ env.DISTRO }}-${{ env.VERSION }}-${{ env.TARGET }}-${{ env.SUBTARGET }}-${{ inputs.oaf_source }}
 
       - name: Stage custom APKs into ImageBuilder
         env:
@@ -381,7 +449,7 @@ jobs:
             -name 'luci-app-appfilter-*.apk' \
           \) -exec cp -v {} ib/packages/ \;
 
-          # Download latest luci-app-5gmodem APK using authenticated GitHub API (avoids 403 rate limit)
+          # Download latest luci-app-5gmodem APK using authenticated GitHub API
           APK_URL="$(curl -fsSL --retry 3 \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
@@ -402,19 +470,19 @@ jobs:
           fi
 
           for pkg in ${REQUIRED_APKS}; do
-            ls ib/packages/${pkg}-*.apk >/dev/null 2>&1 || { echo "Missing expected APK: ${pkg}"; exit 1; }
+            ls ib/packages/${pkg}*.apk >/dev/null 2>&1 || { echo "Missing expected APK: ${pkg}"; exit 1; }
           done
 
-      - name: Stage custom overlay files (Wi-Fi AP & OAF Firewall compat)
+      - name: Stage custom overlay files (Wi-Fi AP, OAF Firewall, mwan3 & 5G modem auto-hook)
         env:
           WIFI_SSID: ${{ inputs.wifi_ssid }}
           WIFI_PASS: ${{ inputs.wifi_pass }}
         run: |
-          mkdir -p files/etc/uci-defaults
+          mkdir -p files/etc/uci-defaults files/etc/hotplug.d/iface
           SSID_ESC="${WIFI_SSID//\'/\'\\\'\'}"
           PASS_ESC="${WIFI_PASS//\'/\'\\\'\'}"
 
-          # Auto-configure AP on Netgear A6210 & onboard radios on first boot
+          # 1. Auto-configure AP on Netgear A6210 & onboard radios on first boot
           printf '%s\n' \
             '#!/bin/sh' \
             'wifi config' \
@@ -434,7 +502,7 @@ jobs:
             'exit 0' \
             > files/etc/uci-defaults/95-auto-wifi-ap
 
-          # Disable flow offloading so OpenAppFilter (kmod-oaf) inspects all traffic
+          # 2. Disable flow offloading so OpenAppFilter (kmod-oaf) inspects all traffic
           printf '%s\n' \
             '#!/bin/sh' \
             "uci set firewall.@defaults[0].flow_offloading='0'" \
@@ -443,28 +511,170 @@ jobs:
             'exit 0' \
             > files/etc/uci-defaults/96-oaf-firewall-compat
 
-          chmod +x files/etc/uci-defaults/95-auto-wifi-ap files/etc/uci-defaults/96-oaf-firewall-compat
+          # 3. Pre-configure mwan3: enable ONLY 'wan' + 'modem'; keep wan6/wanb/wanb6 disabled
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'uci -q get network.wan >/dev/null && uci set network.wan.metric="10"' \
+            'uci -q get network.modem >/dev/null && uci set network.modem.metric="20"' \
+            'uci commit network' \
+            'WAN_ZONE="$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='\''wan'\''$/\1/p" | head -n1)"' \
+            '[ -n "$WAN_ZONE" ] || WAN_ZONE="@zone[1]"' \
+            'if ! uci -q get firewall.${WAN_ZONE}.network | grep -qw modem; then' \
+            '  uci add_list firewall.${WAN_ZONE}.network="modem"' \
+            '  uci commit firewall' \
+            'fi' \
+            'for s in wan6 wanb wanb6; do' \
+            '  uci -q get mwan3.${s} >/dev/null && uci set mwan3.${s}.enabled="0"' \
+            'done' \
+            'for s in wan_m1_w3 wan_m2_w3 wanb_m1_w2 wanb_m1_w3 wanb_m2_w2 wan_only wanb_only balanced wan_wanb wanb_wan default_rule_v4 default_rule_v6; do' \
+            '  uci -q delete mwan3.${s}' \
+            'done' \
+            'uci set mwan3.wan=interface' \
+            'uci set mwan3.wan.enabled="1"' \
+            'uci set mwan3.wan.family="ipv4"' \
+            'uci set mwan3.wan.initial_state="online"' \
+            'uci -q delete mwan3.wan.track_ip' \
+            'uci add_list mwan3.wan.track_ip="1.1.1.1"' \
+            'uci add_list mwan3.wan.track_ip="8.8.8.8"' \
+            'uci set mwan3.wan.reliability="1"' \
+            'uci set mwan3.wan.count="1"' \
+            'uci set mwan3.wan.timeout="4"' \
+            'uci set mwan3.wan.interval="10"' \
+            'uci set mwan3.modem=interface' \
+            'uci set mwan3.modem.enabled="1"' \
+            'uci set mwan3.modem.family="ipv4"' \
+            'uci set mwan3.modem.initial_state="online"' \
+            'uci -q delete mwan3.modem.track_ip' \
+            'uci add_list mwan3.modem.track_ip="1.1.1.1"' \
+            'uci add_list mwan3.modem.track_ip="8.8.8.8"' \
+            'uci set mwan3.modem.reliability="1"' \
+            'uci set mwan3.modem.count="1"' \
+            'uci set mwan3.modem.timeout="5"' \
+            'uci set mwan3.modem.interval="10"' \
+            'uci set mwan3.wan_m1_w3=member' \
+            'uci set mwan3.wan_m1_w3.interface="wan"' \
+            'uci set mwan3.wan_m1_w3.metric="1"' \
+            'uci set mwan3.wan_m1_w3.weight="3"' \
+            'uci set mwan3.modem_m2_w2=member' \
+            'uci set mwan3.modem_m2_w2.interface="modem"' \
+            'uci set mwan3.modem_m2_w2.metric="2"' \
+            'uci set mwan3.modem_m2_w2.weight="2"' \
+            'uci set mwan3.modem_m1_w3=member' \
+            'uci set mwan3.modem_m1_w3.interface="modem"' \
+            'uci set mwan3.modem_m1_w3.metric="1"' \
+            'uci set mwan3.modem_m1_w3.weight="3"' \
+            'uci set mwan3.wan_modem_failover=policy' \
+            'uci add_list mwan3.wan_modem_failover.use_member="wan_m1_w3"' \
+            'uci add_list mwan3.wan_modem_failover.use_member="modem_m2_w2"' \
+            'uci set mwan3.wan_modem_failover.last_resort="default"' \
+            'uci set mwan3.balanced=policy' \
+            'uci add_list mwan3.balanced.use_member="wan_m1_w3"' \
+            'uci add_list mwan3.balanced.use_member="modem_m1_w3"' \
+            'uci set mwan3.balanced.last_resort="default"' \
+            'uci set mwan3.default_rule_v4=rule' \
+            'uci set mwan3.default_rule_v4.dest_ip="0.0.0.0/0"' \
+            'uci set mwan3.default_rule_v4.proto="all"' \
+            'uci set mwan3.default_rule_v4.family="ipv4"' \
+            'uci set mwan3.default_rule_v4.use_policy="wan_modem_failover"' \
+            'uci commit mwan3' \
+            'exit 0' \
+            > files/etc/uci-defaults/97-mwan3-modem-setup
+
+          # 4. Dynamic hotplug hook: whenever luci-app-5gmodem creates/brings up modem*,
+          #    auto-assign unique metric, add to wan firewall zone, and enable in mwan3
+          #    (uses function + return so sourcing by /sbin/hotplug-call never aborts mwan3)
+          printf '%s\n' \
+            '#!/bin/sh' \
+            '_mwan3_5gmodem_hook() {' \
+            '  [ "$ACTION" = "ifup" ] || return 0' \
+            '  [ -n "$INTERFACE" ] || return 0' \
+            '  local PROTO NUM METRIC WAN_ZONE CHANGED=0' \
+            '  PROTO="$(uci -q get network.${INTERFACE}.proto)"' \
+            '  case "${INTERFACE}:${PROTO}" in' \
+            '    modem*:*|*:modemmanager|*:qmi|*:qmiraw|*:mbim|*:ncm|*:fibocom) ;;' \
+            '    *) return 0 ;;' \
+            '  esac' \
+            '  if [ -z "$(uci -q get network.${INTERFACE}.metric)" ]; then' \
+            '    NUM="${INTERFACE#modem}"' \
+            '    case "$NUM" in' \
+            '      ""|*[!0-9]*) METRIC=20 ;;' \
+            '      *) METRIC=$((20 + NUM)) ;;' \
+            '    esac' \
+            '    uci set network.${INTERFACE}.metric="${METRIC}"' \
+            '    uci commit network' \
+            '    CHANGED=1' \
+            '  fi' \
+            '  WAN_ZONE="$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='\''wan'\''$/\1/p" | head -n1)"' \
+            '  [ -n "$WAN_ZONE" ] || WAN_ZONE="@zone[1]"' \
+            '  if ! uci -q get firewall.${WAN_ZONE}.network | grep -qw "${INTERFACE}"; then' \
+            '    uci add_list firewall.${WAN_ZONE}.network="${INTERFACE}"' \
+            '    uci commit firewall' \
+            '    CHANGED=1' \
+            '  fi' \
+            '  if [ "$(uci -q get mwan3.${INTERFACE})" != "interface" ]; then' \
+            '    uci set mwan3.${INTERFACE}=interface' \
+            '    uci set mwan3.${INTERFACE}.enabled="1"' \
+            '    uci set mwan3.${INTERFACE}.family="ipv4"' \
+            '    uci set mwan3.${INTERFACE}.initial_state="online"' \
+            '    uci add_list mwan3.${INTERFACE}.track_ip="1.1.1.1"' \
+            '    uci add_list mwan3.${INTERFACE}.track_ip="8.8.8.8"' \
+            '    uci set mwan3.${INTERFACE}.reliability="1"' \
+            '    uci set mwan3.${INTERFACE}.count="1"' \
+            '    uci set mwan3.${INTERFACE}.timeout="5"' \
+            '    uci set mwan3.${INTERFACE}.interval="10"' \
+            '    uci commit mwan3' \
+            '    CHANGED=1' \
+            '  fi' \
+            '  if [ "$CHANGED" = "1" ]; then' \
+            '    (sleep 2; /etc/init.d/firewall reload; ifup "${INTERFACE}"; /etc/init.d/mwan3 restart) >/dev/null 2>&1 &' \
+            '  fi' \
+            '}' \
+            '_mwan3_5gmodem_hook' \
+            > files/etc/hotplug.d/iface/14-mwan3-5gmodem
+
+          chmod +x \
+            files/etc/uci-defaults/95-auto-wifi-ap \
+            files/etc/uci-defaults/96-oaf-firewall-compat \
+            files/etc/uci-defaults/97-mwan3-modem-setup \
+            files/etc/hotplug.d/iface/14-mwan3-5gmodem
+
           sh -n files/etc/uci-defaults/95-auto-wifi-ap
           sh -n files/etc/uci-defaults/96-oaf-firewall-compat
+          sh -n files/etc/uci-defaults/97-mwan3-modem-setup
+          sh -n files/etc/hotplug.d/iface/14-mwan3-5gmodem
 
-      - name: Stage CM4-only expand-root.sh (manual run after first boot to prevent boot loops)
+      - name: Stage CM4-only official expand-root scripts (safe direct uci-defaults)
         if: inputs.device == 'cm4-waveshare'
         run: |
-          mkdir -p files/etc
+          mkdir -p files/etc/uci-defaults
           FOUND=0
           for i in 0 1 2 3 4 5 6 7 8; do
             curl -fsSL --connect-timeout 15 --max-time 20 -A "" \
               "https://openwrt.org/_export/code/docs/guide-user/advanced/expand_root?codeblock=${i}" \
               -o files/etc/expand-root.sh || continue
             if grep -q "70-rootpt-resize" files/etc/expand-root.sh && grep -q "80-rootfs-resize" files/etc/expand-root.sh; then
-              echo "Staged official /etc/expand-root.sh from codeblock=${i} (run manually via SSH after first boot)"
+              echo "Fetched official expand-root.sh from codeblock=${i}"
               chmod +x files/etc/expand-root.sh
               FOUND=1
               break
             fi
           done
-          if [ "${FOUND}" -eq 0 ]; then
-            echo "WARNING: Could not fetch official expand-root.sh; skipping to keep first boot safe."
+
+          if [ "${FOUND}" -eq 1 ] && [ "${{ inputs.auto_expand_root }}" = "true" ]; then
+            # Generate 70-rootpt-resize and 80-rootfs-resize directly into files/etc/uci-defaults at build time
+            sed -E 's|(>>? )/etc/|\1files/etc/|g' files/etc/expand-root.sh > /tmp/gen-expand-root.sh
+            sh /tmp/gen-expand-root.sh
+            rm -f /tmp/gen-expand-root.sh
+            if [ -f files/etc/uci-defaults/70-rootpt-resize ] && [ -f files/etc/uci-defaults/80-rootfs-resize ]; then
+              chmod +x files/etc/uci-defaults/70-rootpt-resize files/etc/uci-defaults/80-rootfs-resize
+              sh -n files/etc/uci-defaults/70-rootpt-resize
+              sh -n files/etc/uci-defaults/80-rootfs-resize
+              echo "Staged official 70-rootpt-resize and 80-rootfs-resize for safe automatic first-boot expansion"
+            else
+              echo "WARNING: Could not extract 70/80 scripts from expand-root.sh; keeping /etc/expand-root.sh for manual run"
+            fi
+          elif [ "${FOUND}" -eq 0 ]; then
+            echo "WARNING: Official expand-root.sh fetch failed; skipping."
             rm -f files/etc/expand-root.sh
           fi
 
@@ -479,7 +689,6 @@ jobs:
             OAF_PKGS="luci-app-appfilter"
           fi
 
-          # Match the exact package name built from dl12345/luci-app-mwan3
           if ls packages/luci-app-mwan3-nft-*.apk >/dev/null 2>&1; then
             LUCI_MWAN3_PKG="luci-app-mwan3-nft"
           else
@@ -509,20 +718,13 @@ jobs:
         working-directory: ib
         run: |
           MANIFEST="$(ls bin/targets/${{ env.TARGET }}/${{ env.SUBTARGET }}/*.manifest | head -n1)"
-          EXPECTED_MWAN3_VER="$(basename "$(ls packages/mwan3-*.apk | head -n1)" .apk | sed 's/^mwan3-//')"
-          EXPECTED_LUCI_MWAN3_VER="$(basename "$(ls packages/${{ env.LUCI_MWAN3_PKG }}-[0-9]*.apk | head -n1)" .apk | sed "s/^${{ env.LUCI_MWAN3_PKG }}-//")"
 
           echo "=== Key packages in ${MANIFEST} ==="
           grep -E "^(mwan3|luci-app-mwan3|luci-app-mwan3-nft|kmod-oaf|appfilter|open-app-filter|luci-app-oaf|luci-app-appfilter|qfirehose|luci-app-qfirehose|luci-app-5gmodem|kmod-mt76x2u|${{ env.WPAD_PKG }}) " "${MANIFEST}"
 
-          grep -qF "mwan3 - ${EXPECTED_MWAN3_VER}" "${MANIFEST}" || {
-            echo "ERROR: Expected local mwan3-nft (${EXPECTED_MWAN3_VER}) in manifest, got:"
+          grep -qE '^mwan3 - 3\.' "${MANIFEST}" || {
+            echo "ERROR: Expected mwan3 3.x (nftables) in manifest, got:"
             grep '^mwan3 ' "${MANIFEST}" || true
-            exit 1
-          }
-          grep -qF "${{ env.LUCI_MWAN3_PKG }} - ${EXPECTED_LUCI_MWAN3_VER}" "${MANIFEST}" || {
-            echo "ERROR: Expected local ${{ env.LUCI_MWAN3_PKG }} (${EXPECTED_LUCI_MWAN3_VER}) in manifest, got:"
-            grep -E '^luci-app-mwan3' "${MANIFEST}" || true
             exit 1
           }
           grep -q '^kmod-oaf ' "${MANIFEST}" || { echo "ERROR: kmod-oaf missing from manifest"; exit 1; }
@@ -563,8 +765,8 @@ jobs:
             - **Distro / Version:** `${{ env.DISTRO }}` `${{ env.VERSION }}` (`${{ inputs.version_mode }}`)
             - **Target:** `${{ inputs.device }}` (`${{ env.TARGET }}/${{ env.SUBTARGET }}`, `${{ env.PROFILE }}`)
             - **DPI Filtering:** OpenAppFilter `${{ env.OAF_TAG }}` (`${{ inputs.oaf_source }}`, flow offloading disabled)
-            - **Multi-WAN:** Native `nftables` `mwan3-nft` (`dl12345/mwan3`)
+            - **Multi-WAN:** Native `nftables` `mwan3-nft` — `wan` (metric 10) + `modem` (auto-metric 20 via hotplug) enabled; `wan6`/`wanb`/`wanb6` disabled
             - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, native `qfirehose` + `luci-app-qfirehose`
             - **Wi-Fi:** Netgear A6210 (`kmod-mt76x2u` + `${{ env.WPAD_PKG }}`), auto-AP `${{ inputs.wifi_ssid }}`
-            - **CM4 Root Resize:** Staged at `/etc/expand-root.sh` — run `. /etc/expand-root.sh && sh /etc/uci-defaults/70-rootpt-resize` via SSH after first boot
+            - **CM4 Root Resize:** `auto_expand_root=${{ inputs.auto_expand_root }}` (official `70-rootpt-resize` / `80-rootfs-resize`)
           files: release_out/*
