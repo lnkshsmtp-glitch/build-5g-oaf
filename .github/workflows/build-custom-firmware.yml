@@ -1,16 +1,40 @@
-name: Build ImmortalWrt 25.12 (OAF + 5G + QFirehose + A6210)
+name: Build ImmortalWrt 25.12.2 (SDK + ImageBuilder)
 
 on:
   workflow_dispatch:
     inputs:
       target_device:
-        description: "Device to compile"
+        description: "Device to build"
         type: choice
         default: both
         options:
           - both
           - cm4
           - mt3000
+      version:
+        description: "ImmortalWrt release version (e.g., 25.12.2)"
+        type: string
+        default: "25.12.2"
+      include_oaf:
+        description: "Compile latest destan19/OpenAppFilter (DPI filtering)"
+        type: boolean
+        default: true
+      oaf_ref:
+        description: "OpenAppFilter branch/tag/commit (blank = latest default branch)"
+        type: string
+        default: ""
+      include_5gmodem:
+        description: "Include RM530N-GL drivers + ModemManager + luci-app-5gmodem"
+        type: boolean
+        default: true
+      include_qfirehose:
+        description: "Compile qfirehose + luci-app-qfirehose (Quectel firmware upgrade)"
+        type: boolean
+        default: true
+      include_a6210_wifi:
+        description: "Include Netgear A6210 (kmod-mt76x2u) + auto-configured Wi-Fi AP"
+        type: boolean
+        default: true
       wifi_ssid:
         description: "Default Wi-Fi AP SSID"
         type: string
@@ -48,59 +72,126 @@ jobs:
       matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
 
     steps:
-      - name: Free up GitHub Runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h
-
-      - name: Install ImmortalWrt build dependencies
+      - name: Install SDK & ImageBuilder host dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
-            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
-            flex gawk gcc-multilib g++-multilib gettext git gperf haveged help2man \
-            intltool jq libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
-            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
-            libpython3-dev libreadline-dev libssl-dev libtool lrzsz msmtp \
-            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pyelftools \
-            python3-setuptools qemu-utils rsync scons squashfs-tools subversion \
-            swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+            build-essential file libncurses-dev zlib1g-dev gawk git \
+            gettext libssl-dev xsltproc rsync wget unzip python3 \
+            python3-setuptools zstd jq curl time
 
-      - name: Clone ImmortalWrt 25.12 source
-        run: |
-          git clone --depth=1 -b openwrt-25.12 https://github.com/immortalwrt/immortalwrt.git openwrt
-
-      - name: Add OpenAppFilter, luci-app-5gmodem & luci-app-qfirehose
-        working-directory: openwrt
-        run: |
-          # 1. OpenAppFilter (DPI app/protocol filter: kmod-oaf + appfilter + luci-app-oaf)
-          git clone --depth=1 https://github.com/destan19/OpenAppFilter.git package/OpenAppFilter
-
-          # 2. luci-app-qfirehose (includes both qfirehose and luci-app-qfirehose)
-          git clone --depth=1 https://github.com/4IceG/luci-app-qfirehose.git package/luci-app-qfirehose
-
-          # 3. Feed for luci-app-5gmodem
-          echo "src-git modem5g https://github.com/fildunsky/luci-app-5gmodem.git" >> feeds.conf.default
-
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-      - name: Stage rootfs overlay files (Auto-AP, QFirehose symlink, CM4 SD resize)
-        working-directory: openwrt
+      - name: Download and extract ImmortalWrt SDK & ImageBuilder
         env:
+          VERSION: ${{ inputs.version }}
+          TARGET: ${{ matrix.target }}
+          SUBTARGET: ${{ matrix.subtarget }}
+        run: |
+          BASE="https://downloads.immortalwrt.org/releases/${VERSION}/targets/${TARGET}/${SUBTARGET}"
+          SUMS="$(curl -fsSL "${BASE}/sha256sums")"
+
+          IB_FILE="$(echo "${SUMS}" | grep -oE 'immortalwrt-imagebuilder-[^ ]+\.tar\.(zst|xz)' | head -n1)"
+          test -n "${IB_FILE}" || { echo "ImageBuilder not found at ${BASE}"; exit 1; }
+          curl -fLO "${BASE}/${IB_FILE}"
+          mkdir -p ib ib/packages
+          tar -xf "${IB_FILE}" -C ib --strip-components=1
+          rm -f "${IB_FILE}"
+
+          SDK_FILE="$(echo "${SUMS}" | grep -oE 'immortalwrt-sdk-[^ ]+\.tar\.(zst|xz)' | head -n1)"
+          test -n "${SDK_FILE}" || { echo "SDK not found at ${BASE}"; exit 1; }
+          curl -fLO "${BASE}/${SDK_FILE}"
+          mkdir -p sdk
+          tar -xf "${SDK_FILE}" -C sdk --strip-components=1
+          rm -f "${SDK_FILE}"
+
+      - name: Compile latest OpenAppFilter & QFirehose in SDK
+        if: ${{ inputs.include_oaf || inputs.include_qfirehose }}
+        working-directory: sdk
+        env:
+          INCLUDE_OAF: ${{ inputs.include_oaf }}
+          OAF_REF: ${{ inputs.oaf_ref }}
+          INCLUDE_QFIREHOSE: ${{ inputs.include_qfirehose }}
+        run: |
+          if [ "${INCLUDE_OAF}" = "true" ]; then
+            if [ -n "${OAF_REF}" ]; then
+              git clone https://github.com/destan19/OpenAppFilter.git package/OpenAppFilter
+              git -C package/OpenAppFilter checkout "${OAF_REF}"
+            else
+              git clone --depth=1 https://github.com/destan19/OpenAppFilter.git package/OpenAppFilter
+            fi
+            echo "Building destan19/OpenAppFilter commit: $(git -C package/OpenAppFilter rev-parse --short HEAD)"
+          fi
+
+          if [ "${INCLUDE_QFIREHOSE}" = "true" ]; then
+            git clone --depth=1 https://github.com/4IceG/luci-app-qfirehose.git package/luci-app-qfirehose
+          fi
+
+          # Update only packages & luci feeds and install only direct build dependencies
+          ./scripts/feeds update packages luci
+          ./scripts/feeds install luci-base luci-compat luci-lib-jsonc luci-lua-runtime cgi-io sms-tool sqlite3 curl
+
+          cat << 'END_SDK_CFG' > .config
+          CONFIG_ALL=n
+          CONFIG_ALL_KMODS=n
+          CONFIG_ALL_NONSHARED=n
+          END_SDK_CFG
+
+          if [ "${INCLUDE_OAF}" = "true" ]; then
+            cat << 'END_SDK_OAF' >> .config
+          CONFIG_PACKAGE_luci-app-oaf=y
+          CONFIG_PACKAGE_appfilter=y
+          CONFIG_PACKAGE_kmod-oaf=y
+          END_SDK_OAF
+          fi
+
+          if [ "${INCLUDE_QFIREHOSE}" = "true" ]; then
+            cat << 'END_SDK_QF' >> .config
+          CONFIG_PACKAGE_qfirehose=y
+          CONFIG_PACKAGE_luci-app-qfirehose=y
+          END_SDK_QF
+          fi
+
+          make defconfig
+
+          if [ "${INCLUDE_OAF}" = "true" ]; then
+            make package/OpenAppFilter/open-app-filter/compile -j$(nproc) || make package/OpenAppFilter/open-app-filter/compile -j1 V=s
+            make package/OpenAppFilter/oaf/compile -j$(nproc) || make package/OpenAppFilter/oaf/compile -j1 V=s
+            make package/OpenAppFilter/luci-app-oaf/compile -j$(nproc) || make package/OpenAppFilter/luci-app-oaf/compile -j1 V=s
+          fi
+
+          if [ "${INCLUDE_QFIREHOSE}" = "true" ]; then
+            make package/luci-app-qfirehose/qfirehose/compile -j$(nproc) || make package/luci-app-qfirehose/qfirehose/compile -j1 V=s
+            make package/luci-app-qfirehose/luci-app-qfirehose/compile -j$(nproc) || make package/luci-app-qfirehose/luci-app-qfirehose/compile -j1 V=s
+          fi
+
+          # Copy all SDK-built APKs (user-space + kmod-oaf) into ImageBuilder
+          find bin -name '*.apk' -exec cp -v {} ../ib/packages/ \;
+          ls -lh ../ib/packages/
+
+      - name: Download latest luci-app-5gmodem APK into ImageBuilder
+        if: ${{ inputs.include_5gmodem }}
+        run: |
+          APK_URL="$(curl -fsSL https://api.github.com/repos/fildunsky/luci-app-5gmodem/releases/latest \
+            | jq -r '.assets[] | select(.name | test("^luci-app-5gmodem-[0-9].*\\.apk$")) | .browser_download_url' \
+            | head -n1)"
+          test -n "${APK_URL}" || { echo "luci-app-5gmodem APK not found"; exit 1; }
+          curl -fL "${APK_URL}" -o "ib/packages/$(basename "${APK_URL}")"
+
+      - name: Stage rootfs overlay files
+        env:
+          INCLUDE_A6210: ${{ inputs.include_a6210_wifi }}
+          INCLUDE_QFIREHOSE: ${{ inputs.include_qfirehose }}
           WIFI_SSID: ${{ inputs.wifi_ssid }}
           WIFI_PASS: ${{ inputs.wifi_password }}
           IS_SDCARD: ${{ matrix.is_sdcard }}
         run: |
           mkdir -p files/etc/uci-defaults
 
-          # 1. Auto-configure Wi-Fi AP (covers Netgear A6210 mt76x2u & MT3000 onboard Wi-Fi)
-          {
-            printf '#!/bin/sh\n'
-            printf "WIFI_SSID='%s'\n" "${WIFI_SSID}"
-            printf "WIFI_PASS='%s'\n" "${WIFI_PASS}"
-            cat << 'END_WIFI'
+          if [ "${INCLUDE_A6210}" = "true" ]; then
+            {
+              printf '#!/bin/sh\n'
+              printf "WIFI_SSID='%s'\n" "${WIFI_SSID}"
+              printf "WIFI_PASS='%s'\n" "${WIFI_PASS}"
+              cat << 'END_WIFI'
           wifi config
           for dev in $(uci show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
               uci set wireless.${dev}.disabled='0'
@@ -116,11 +207,12 @@ jobs:
           uci commit wireless
           exit 0
           END_WIFI
-          } > files/etc/uci-defaults/90-auto-wifi-ap
-          chmod +x files/etc/uci-defaults/90-auto-wifi-ap
+            } > files/etc/uci-defaults/90-auto-wifi-ap
+            chmod +x files/etc/uci-defaults/90-auto-wifi-ap
+          fi
 
-          # 2. Ensure both qfirehose and QFirehose binary names resolve cleanly
-          cat << 'END_QF' > files/etc/uci-defaults/91-qfirehose-symlink
+          if [ "${INCLUDE_QFIREHOSE}" = "true" ]; then
+            cat << 'END_QF' > files/etc/uci-defaults/91-qfirehose-symlink
           #!/bin/sh
           if [ -x /usr/bin/QFirehose ] && [ ! -e /usr/bin/qfirehose ]; then
               ln -sf /usr/bin/QFirehose /usr/bin/qfirehose
@@ -129,9 +221,9 @@ jobs:
           fi
           exit 0
           END_QF
-          chmod +x files/etc/uci-defaults/91-qfirehose-symlink
+            chmod +x files/etc/uci-defaults/91-qfirehose-symlink
+          fi
 
-          # 3. CM4-only: SquashFS + ext4-overlay SD-card auto-resize
           if [ "${IS_SDCARD}" = "true" ]; then
             cat << 'END_70' > files/etc/uci-defaults/70-rootpt-resize
           if [ ! -e /etc/rootpt-resize ] \
@@ -174,91 +266,48 @@ jobs:
             printf '/etc/uci-defaults/70-rootpt-resize\n/etc/uci-defaults/80-rootfs-resize\n' > files/etc/sysupgrade.conf
           fi
 
-      - name: Generate board .config
-        working-directory: openwrt
+      - name: Build SquashFS firmware image with ImageBuilder
+        working-directory: ib
         env:
-          TARGET: ${{ matrix.target }}
-          SUBTARGET: ${{ matrix.subtarget }}
           PROFILE: ${{ matrix.profile }}
           IS_SDCARD: ${{ matrix.is_sdcard }}
+          INCLUDE_OAF: ${{ inputs.include_oaf }}
+          INCLUDE_5GMODEM: ${{ inputs.include_5gmodem }}
+          INCLUDE_QFIREHOSE: ${{ inputs.include_qfirehose }}
+          INCLUDE_A6210: ${{ inputs.include_a6210_wifi }}
         run: |
-          cat << EOF > .config
-          CONFIG_TARGET_${TARGET}=y
-          CONFIG_TARGET_${TARGET}_${SUBTARGET}=y
-          CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${PROFILE}=y
-          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          PKGS="luci luci-compat cgi-io luci-app-ttyd nano curl unzip picocom"
 
-          # Base LuCI & utilities
-          CONFIG_PACKAGE_luci=y
-          CONFIG_PACKAGE_luci-compat=y
-          CONFIG_PACKAGE_cgi-io=y
-          CONFIG_PACKAGE_luci-app-ttyd=y
-          CONFIG_PACKAGE_nano=y
-          CONFIG_PACKAGE_curl=y
-          CONFIG_PACKAGE_unzip=y
-          CONFIG_PACKAGE_picocom=y
-
-          # OpenAppFilter (DPI app & protocol filtering)
-          CONFIG_PACKAGE_luci-app-oaf=y
-          CONFIG_PACKAGE_appfilter=y
-          CONFIG_PACKAGE_kmod-oaf=y
-
-          # 4G/5G Quectel RM530N-GL + ModemManager + luci-app-5gmodem
-          CONFIG_PACKAGE_usbutils=y
-          CONFIG_PACKAGE_usb-modeswitch=y
-          CONFIG_PACKAGE_kmod-usb-serial-option=y
-          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
-          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
-          CONFIG_PACKAGE_kmod-usbmon=y
-          CONFIG_PACKAGE_modemmanager=y
-          CONFIG_PACKAGE_luci-proto-modemmanager=y
-          CONFIG_PACKAGE_sms-tool=y
-          CONFIG_PACKAGE_luci-app-5gmodem=y
-
-          # Quectel Firmware Flashing (QFirehose + LuCI UI)
-          CONFIG_PACKAGE_qfirehose=y
-          CONFIG_PACKAGE_luci-app-qfirehose=y
-          CONFIG_PACKAGE_debugfs=y
-
-          # Netgear A6210 USB Wi-Fi (MT7612U) & AP stack
-          CONFIG_PACKAGE_kmod-mt76x2u=y
-          CONFIG_PACKAGE_wpad-basic-mbedtls=y
-          CONFIG_PACKAGE_iw=y
-          CONFIG_PACKAGE_iwinfo=y
-          CONFIG_PACKAGE_wireless-regdb=y
-          EOF
-
-          if [ "${IS_SDCARD}" = "true" ]; then
-            cat << 'END_CM4' >> .config
-          # CM4 Waveshare Dual-ETH (RTL8153) + SD-card auto-resize tools
-          CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
-          CONFIG_PACKAGE_parted=y
-          CONFIG_PACKAGE_losetup=y
-          CONFIG_PACKAGE_resize2fs=y
-          CONFIG_PACKAGE_blkid=y
-          CONFIG_PACKAGE_e2fsprogs=y
-          # Force SquashFS overlay to ext4 so resize2fs expands online cleanly
-          # CONFIG_PACKAGE_mkf2fs is not set
-          # CONFIG_PACKAGE_f2fs-tools is not set
-          END_CM4
+          if [ "${INCLUDE_OAF}" = "true" ]; then
+            PKGS="${PKGS} luci-app-oaf appfilter kmod-oaf"
           fi
 
-          make defconfig
-          grep -E "CONFIG_PACKAGE_(qfirehose|luci-app-qfirehose|luci-app-5gmodem|luci-app-oaf)=" .config
+          if [ "${INCLUDE_5GMODEM}" = "true" ]; then
+            PKGS="${PKGS} usbutils usb-modeswitch kmod-usb-serial-option kmod-usb-net-cdc-mbim kmod-usb-net-qmi-wwan kmod-usbmon modemmanager luci-proto-modemmanager sms-tool luci-app-5gmodem"
+          fi
 
-      - name: Download source tarballs
-        working-directory: openwrt
-        run: make download -j$(nproc)
+          if [ "${INCLUDE_QFIREHOSE}" = "true" ]; then
+            PKGS="${PKGS} qfirehose luci-app-qfirehose debugfs"
+          fi
 
-      - name: Compile firmware (45-90 min)
-        working-directory: openwrt
-        run: |
-          make -j$(nproc) || make -j1 V=s
+          if [ "${INCLUDE_A6210}" = "true" ]; then
+            PKGS="${PKGS} kmod-mt76x2u wpad-basic-mbedtls iw iwinfo wireless-regdb"
+          fi
+
+          if [ "${IS_SDCARD}" = "true" ]; then
+            # Exclude mkf2fs/f2fs-tools on CM4 so SquashFS formats /overlay as ext4 for clean online resize2fs
+            PKGS="${PKGS} kmod-usb-net-rtl8152 parted losetup resize2fs blkid e2fsprogs -mkf2fs -f2fs-tools"
+          fi
+
+          make image \
+            PROFILE="${PROFILE}" \
+            FILES="${GITHUB_WORKSPACE}/files" \
+            PACKAGES="${PKGS}"
 
       - name: Stage build outputs for release
         run: |
           mkdir -p out-${{ matrix.board }}
-          OUT="openwrt/bin/targets/${{ matrix.target }}/${{ matrix.subtarget }}"
+          OUT="ib/bin/targets/${{ matrix.target }}/${{ matrix.subtarget }}"
           cp "${OUT}"/*squashfs*.img.gz out-${{ matrix.board }}/ 2>/dev/null || true
           cp "${OUT}"/*squashfs*.bin out-${{ matrix.board }}/ 2>/dev/null || true
           cp "${OUT}"/sha256sums out-${{ matrix.board }}/sha256sums-${{ matrix.board }}
@@ -284,12 +333,12 @@ jobs:
       - name: Publish combined GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "immortalwrt-25.12-5g-oaf-b${{ github.run_number }}"
-          name: "ImmortalWrt 25.12 (OAF + 5G + QFirehose + A6210) Build #${{ github.run_number }}"
+          tag_name: "immortalwrt-${{ inputs.version }}-5g-oaf-b${{ github.run_number }}"
+          name: "ImmortalWrt ${{ inputs.version }} (Latest OAF + 5G + QFirehose + A6210) Build #${{ github.run_number }}"
           body: |
-            - **Targets:** Raspberry Pi CM4 (`rpi-4`, SquashFS + ext4-overlay SD auto-resize) & GL.iNet GL-MT3000 (`glinet_gl-mt3000`, SquashFS)
-            - **DPI Filtering:** OpenAppFilter (`luci-app-oaf`, `appfilter`, `kmod-oaf`)
-            - **5G Modem:** Quectel RM530N-GL (`ModemManager`, `luci-proto-modemmanager`, `luci-app-5gmodem`)
-            - **Modem Flashing:** `qfirehose` + `luci-app-qfirehose` baked into ROM
-            - **Wi-Fi AP:** Netgear A6210 (`kmod-mt76x2u`) + auto-configured AP (`SSID: ${{ inputs.wifi_ssid }}`)
+            - **Targets:** `${{ inputs.target_device }}` (CM4: SquashFS + ext4-overlay SD auto-resize | MT3000: SquashFS)
+            - **OpenAppFilter (`destan19/OpenAppFilter`):** `${{ inputs.include_oaf }}` (ref: `${{ inputs.oaf_ref || 'latest' }}`)
+            - **5G Modem (`luci-app-5gmodem`):** `${{ inputs.include_5gmodem }}`
+            - **Quectel Flasher (`qfirehose`):** `${{ inputs.include_qfirehose }}`
+            - **Netgear A6210 + Auto-AP:** `${{ inputs.include_a6210_wifi }}` (SSID: `${{ inputs.wifi_ssid }}`)
           files: release-files/*
