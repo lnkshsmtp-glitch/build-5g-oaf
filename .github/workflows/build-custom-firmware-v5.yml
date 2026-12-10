@@ -42,7 +42,7 @@ on:
           - upstream-latest
           - immortalwrt-feed
       auto_expand_root:
-        description: "Auto-expand CM4 SD root on first boot using repo scripts/expand-root.sh (false = stage /etc/expand-root.sh only)"
+        description: "Auto-expand CM4 SD root on first boot using official expand-root.sh (false = stage /etc/expand-root.sh only)"
         type: boolean
         required: true
         default: true
@@ -64,9 +64,6 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Resolve target, distro, and firmware version
         run: |
           DISTRO="${{ inputs.distro }}"
@@ -700,35 +697,182 @@ jobs:
           sh -n files/etc/uci-defaults/97-mwan3-modem-setup
           sh -n files/etc/hotplug.d/iface/14-mwan3-5gmodem
 
-      - name: Stage CM4 official expand-root.sh from repository (no external fetch)
+      - name: Stage CM4 official expand-root.sh (GitHub API + verbatim official fallback, no git checkout)
         if: inputs.device == 'cm4-waveshare'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p files/etc/uci-defaults
 
-          SRC_SCRIPT=""
+          # 1. Try reading scripts/expand-root.sh (or snippet.bash) from this repo via GitHub Contents API
+          #    (completely avoids actions/checkout git fetch issues)
+          FETCHED=0
           for candidate in scripts/expand-root.sh expand-root.sh scripts/snippet.bash snippet.bash; do
-            if [ -s "${candidate}" ]; then
-              SRC_SCRIPT="${candidate}"
-              break
+            if curl -fsSL --retry 2 \
+              -H "Accept: application/vnd.github.raw+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/${candidate}?ref=${GITHUB_REF_NAME}" \
+              -o /tmp/repo-expand-root.sh 2>/dev/null; then
+              if grep -q "70-rootpt-resize" /tmp/repo-expand-root.sh && grep -q "80-rootfs-resize" /tmp/repo-expand-root.sh; then
+                echo "Loaded official expand-root.sh from repo via GitHub API: ${candidate}"
+                tr -d '\r' < /tmp/repo-expand-root.sh > files/etc/expand-root.sh
+                rm -f /tmp/repo-expand-root.sh
+                FETCHED=1
+                break
+              fi
             fi
           done
 
-          if [ -z "${SRC_SCRIPT}" ]; then
-            echo "ERROR: Official expand-root script not found in repository."
-            echo "Please commit your downloaded snippet.bash to 'scripts/expand-root.sh' and re-run."
-            exit 1
+          # 2. If not present in repo, decode the exact unmodified official OpenWrt expand-root.sh verbatim
+          if [ "${FETCHED}" -ne 1 ]; then
+            echo "Repo copy not found; using embedded verbatim official OpenWrt expand-root.sh"
+            tr -d ' \t\r\n' << 'B64_EOF' | base64 -d > files/etc/expand-root.sh
+          IyBTdGFydCBvZiBleHBhbmQtcm9vdC5zaAojIFVwZGF0ZSB3aXRoOiBzaCAvZXRjL2V4cGFuZC1y
+          b290LnNoIC0tdXBkYXRlIChzaG93cyB3aGF0IGNoYW5nZWQgb24gdGhlIHdpa2ksIHRoZW4gYXNr
+          cykKaWYgWyAiJHsxOi19IiA9IC0tdXBkYXRlIF0KdGhlbgogIFVSTD0iJHtFWFBBTkRfUk9PVF9V
+          Ukw6LWh0dHBzOi8vb3BlbndydC5vcmcvX2V4cG9ydC9jb2RlL2RvY3MvZ3VpZGUtdXNlci9hZHZh
+          bmNlZC9leHBhbmRfcm9vdD9jb2RlYmxvY2s9M30iCiAgTkVXPS90bXAvZXhwYW5kLXJvb3QtdXBk
+          YXRlL2V4cGFuZC1yb290LnNoCiAgT0xEPS9ldGMvZXhwYW5kLXJvb3Quc2gKICBybSAtcmYgIiR7
+          TkVXJS8qfSI7IG1rZGlyIC1wICIke05FVyUvKn0iCiAgaWYgISB3Z2V0IC1xIC1PICIke05FV30i
+          ICIke1VSTH0iIFwKICAgIHx8IFsgIiQoaGVhZCAtbiAxICIke05FV30iKSIgIT0gIiMgU3RhcnQg
+          b2YgZXhwYW5kLXJvb3Quc2giIF0gXAogICAgfHwgWyAiJCh0YWlsIC1uIDEgIiR7TkVXfSIpIiAh
+          PSAiIyBFbmQgb2YgZXhwYW5kLXJvb3Quc2giIF0KICB0aGVuCiAgICBlY2hvICJDb3VsZCBub3Qg
+          ZG93bmxvYWQgdGhlIGNvbXBsZXRlIHNjcmlwdCBmcm9tICR7VVJMfSIKICAgIGV4aXQgMQogIGZp
+          CiAgaWYgY21wIC1zICIke05FV30iICIke09MRH0iCiAgdGhlbgogICAgZWNobyAiQWxyZWFkeSB1
+          cCB0byBkYXRlIChkb3dubG9hZGVkICQoZGF0ZSAtciAiJHtPTER9IikpIgogICAgZXhpdCAwCiAg
+          ZWxpZiBbICEgLWYgIiR7T0xEfSIgXQogIHRoZW4KICAgIGNhdCAiJHtORVd9IgogIGVsaWYgdHlw
+          ZSBkaWZmID4gL2Rldi9udWxsCiAgdGhlbgogICAgZGlmZiAtdSAiJHtPTER9IiAiJHtORVd9Igog
+          IGVsc2UKICAgICMgTm8gZGlmZiBpbiBCdXN5Qm94IGJ5IGRlZmF1bHQgKGluc3RhbGwgZGlmZnV0
+          aWxzIGZvciBhIGZ1bGwgZGlmZik6IGxpc3QgcmVtb3ZlZCBhbmQgYWRkZWQgbGluZXMKICAgIGF3
+          ayAtZSAnRk5SID09IDEgeyBmKysgfSBmID09IDEgeyBuWyQwXSsrOyBuZXh0IH0KICAgICAgZiA9
+          PSAyIHsgb1skMF0rKzsgaWYgKG5bJDBdLS0gPiAwKSBuZXh0OyBwcmludCAiLSAiICQwOyBuZXh0
+          IH0KICAgICAgeyBpZiAob1skMF0tLSA+IDApIG5leHQ7IHByaW50ICIrICIgJDAgfScgIiR7TkVX
+          fSIgIiR7T0xEfSIgIiR7TkVXfSIKICBmaQogIGVjaG8KICBwcmludGYgIkluc3RhbGwgdGhpcyB2
+          ZXJzaW9uPyBbeS9OXSAiCiAgcmVhZCAtciBSRVBMWQogIGNhc2UgIiR7UkVQTFl9IiBpbiBbeVld
+          KikgOzsgKikgZXhpdCAxIDs7IGVzYWMKICBjZCAiJHtORVclLyp9IiAmJiBzaCAuL2V4cGFuZC1y
+          b290LnNoICYmIGVjaG8gIlVwZGF0ZWQgL2V0Yy9leHBhbmQtcm9vdC5zaCBhbmQgdGhlIHN0YXJ0
+          dXAgc2NyaXB0cyIKICBleGl0CmZpCiMgQ29uZmlndXJlIHN0YXJ0dXAgc2NyaXB0cwpjYXQgPDwg
+          IkVPRiIgPiAvZXRjL3VjaS1kZWZhdWx0cy83MC1yb290cHQtcmVzaXplCmlmIFsgISAtZSAvZXRj
+          L3Jvb3RwdC1yZXNpemUgXSBcCiAgJiYgdHlwZSBwYXJ0ZWQgPiAvZGV2L251bGwgXAogICYmIGxv
+          Y2sgLW4gL3Zhci9sb2NrL3Jvb3QtcmVzaXplCnRoZW4KICAjIEF0IGJvb3QgdGhpcyBydW5zIGJl
+          Zm9yZSB0aGUgc3lzdGVtIGxvZyBzdGFydHMsIHNvIGFsc28gbG9nIHRvIHRoZSBrZXJuZWwgbG9n
+          IChkbWVzZywgbG9ncmVhZCkKICBsb2coKSB7IGxvZ2dlciAtdCBleHBhbmQtcm9vdCAiJDEiOyBl
+          Y2hvICJleHBhbmQtcm9vdDogJDEiID4gL2Rldi9rbXNnOyB9CiAgUk9PVF9CTEs9IiQocmVhZGxp
+          bmsgLWYgL3N5cy9kZXYvYmxvY2svIiQoYXdrIC1lIFwKICAgICckOT09Ii9kZXYvcm9vdCJ7cHJp
+          bnQgJDM7IGV4aXR9JyAvcHJvYy9zZWxmL21vdW50aW5mbykiKSIKICBST09UX0RJU0s9Ii9kZXYv
+          JChiYXNlbmFtZSAiJHtST09UX0JMSyUvKn0iKSIKICBST09UX1BBUlQ9IiR7Uk9PVF9CTEsjIypb
+          XjAtOV19IgogIGlmIFsgLXogIiR7Uk9PVF9QQVJUfSIgXSB8fCBbICEgLWIgIiR7Uk9PVF9ESVNL
+          fSIgXQogIHRoZW4KICAgIGxvZyAicm9vdCAoJHtST09UX0JMS30pIGlzIG5vdCBhIHBhcnRpdGlv
+          biBvZiBhIGRpc2ssIG5vdCByZXNpemluZyIKICAgIGV4aXQgMQogIGZpCiAgZGlza2lkKCkgeyBk
+          ZCBpZj0iJHtST09UX0RJU0t9IiBicz0xIHNraXA9NDQwIGNvdW50PTQgMj4vZGV2L251bGwgfCBo
+          ZXhkdW1wIC1lICcxLzQgIiUwOHgiJyAyPi9kZXYvbnVsbDsgfQogICMgQ29tcGFyZSByYXcgYnl0
+          ZXMgd2l0aCBjbXAsIHNvIHRoaXMgYWxzbyB3b3JrcyB3aXRob3V0IGhleGR1bXAKICBpZHNhbWUo
+          KSB7IGRkIGlmPSIke1JPT1RfRElTS30iIGJzPTEgc2tpcD00NDAgY291bnQ9NCAyPi9kZXYvbnVs
+          bCB8IGNtcCAtcyAtIC90bXAvZXhwYW5kLXJvb3QuZGlza2lkOyB9CiAgZGQgaWY9IiR7Uk9PVF9E
+          SVNLfSIgb2Y9L3RtcC9leHBhbmQtcm9vdC5kaXNraWQgYnM9MSBza2lwPTQ0MCBjb3VudD00IDI+
+          L2Rldi9udWxsCiAgcGFydGVkIC1mIC1zICIke1JPT1RfRElTS30iIFwKICAgIHJlc2l6ZXBhcnQg
+          IiR7Uk9PVF9QQVJUfSIgMTAwJQogICMgcGFydGVkIGdpdmVzIGFuIE1CUiBkaXNrIHdpdGhvdXQg
+          Ym9vdCBjb2RlIGEgbmV3IGRpc2sgSUQuIFB1dCB0aGUgb2xkIG9uZSBiYWNrLCBzbyBldmVyeSBj
+          b3B5IG9mIGl0CiAgIyAoY21kbGluZS50eHQgYW5kIHBhcnR1dWlkLnR4dCBvbiBSYXNwYmVycnkg
+          UGksIGJvb3Qgc2NyaXB0cyBvbiBvdGhlciBib2FyZHMpIHN0YXlzIHZhbGlkCiAgaWRzYW1lIHx8
+          IHsgZGQgaWY9L3RtcC9leHBhbmQtcm9vdC5kaXNraWQgb2Y9IiR7Uk9PVF9ESVNLfSIgYnM9MSBz
+          ZWVrPTQ0MCBjb3VudD00IGNvbnY9bm90cnVuYyAyPi9kZXYvbnVsbDsgc3luYzsgfQogIG1vdW50
+          X3Jvb3QgZG9uZQogICMgUmVtZW1iZXIgd2hpY2ggYm9vdCByZXNpemVkIHRoZSBwYXJ0aXRpb246
+          IDgwLXJvb3Rmcy1yZXNpemUgd2FpdHMgZm9yIGEgbGF0ZXIgb25lCiAgY2F0IC9wcm9jL3N5cy9r
+          ZXJuZWwvcmFuZG9tL2Jvb3RfaWQgPiAvZXRjL3Jvb3RwdC1yZXNpemUKCiAgIyBGYWxsYmFjayBp
+          ZiB0aGUgSUQgY291bGQgbm90IGJlIHB1dCBiYWNrOiBwb2ludCBjbWRsaW5lLnR4dCBhdCB0aGUg
+          bmV3IG9uZSAoUmFzcGJlcnJ5IFBpLCBNQlIgb25seTsKICAjIG9uIEdQVCB0aGUgZmlyc3QgcGFy
+          dGl0aW9uIHR5cGUgaXMgMHhlZSBhbmQgcGFydGl0aW9uIElEcyBkbyBub3QgY2hhbmdlKQogIEhF
+          WDg9IlswLTlhLWZdWzAtOWEtZl1bMC05YS1mXVswLTlhLWZdWzAtOWEtZl1bMC05YS1mXVswLTlh
+          LWZdWzAtOWEtZl0iCiAgTkVXX0lEPSIkKGRpc2tpZCkiCiAgY2FzZSAiJHtORVdfSUR9IiBpbiAk
+          e0hFWDh9KSA7OyAqKSBORVdfSUQ9IiQoYmxraWQgLXAgLXMgUFRVVUlEIC1vIHZhbHVlICIke1JP
+          T1RfRElTS30iIDI+L2Rldi9udWxsKSIgOzsgZXNhYwogIGlmICEgaWRzYW1lICYmIFsgLWUgL2Jv
+          b3QvY21kbGluZS50eHQgXSBcCiAgICAmJiBbICIkKGRkIGlmPSIke1JPT1RfRElTS30iIGJzPTEg
+          c2tpcD00NTAgY291bnQ9MSAyPi9kZXYvbnVsbCB8IGhleGR1bXAgLWUgJzEvMSAiJTAyeCInIDI+
+          L2Rldi9udWxsKSIgIT0gZWUgXQogIHRoZW4KICAgIGNhc2UgIiR7TkVXX0lEfSIgaW4KICAgICAg
+          JHtIRVg4fSkKICAgICAgICBzZWQgLWkgInMvcm9vdD1QQVJUVVVJRD1bMC05YS1mXVx7OFx9LVsw
+          LTlhLWZdWzAtOWEtZl0vcm9vdD1QQVJUVVVJRD0ke05FV19JRH0tJChwcmludGYgJTAyeCAiJHtS
+          T09UX1BBUlR9IikvIiAvYm9vdC9jbWRsaW5lLnR4dAogICAgICAgIFsgLWUgL2Jvb3QvcGFydHV1
+          aWQudHh0IF0gJiYgZWNobyAiJHtORVdfSUR9IiA+IC9ib290L3BhcnR1dWlkLnR4dAogICAgICAg
+          IDs7CiAgICAgICopCiAgICAgICAgbG9nICJjb3VsZCBub3QgcmVhZCB0aGUgbmV3IGRpc2sgSUQ6
+          IHNldCByb290PVBBUlRVVUlEPTxkaXNrIElEPi0kKHByaW50ZiAlMDJ4ICIke1JPT1RfUEFSVH0i
+          KSBpbiAvYm9vdC9jbWRsaW5lLnR4dCBiZWZvcmUgcmVib290aW5nIgogICAgICAgIGV4aXQgMQog
+          ICAgICAgIDs7CiAgICBlc2FjCiAgZmkKCiAgIyBEbyB3aGF0IC9ldGMvaW5pdC5kL2RvbmUgd291
+          bGQgaGF2ZSBkb25lOiB0aGUgY29uZmlnIHJlc3RvcmUgYWxyZWFkeSBoYXBwZW5lZCBpbiB0aGlz
+          IGJvb3QsCiAgIyBhbmQgYSBiYWNrdXAgbGVmdCBiZWhpbmQgd291bGQgYmUgcmVzdG9yZWQgYWdh
+          aW4gYXQgdGhlIG5leHQgYm9vdAogIHJtIC1mIC90bXAvZXhwYW5kLXJvb3QuZGlza2lkIC9zeXN1
+          cGdyYWRlLnRneiAvdG1wL3N5c3VwZ3JhZGUudGFyOyBzeW5jCiAgcmVib290CmZpCmV4aXQgMQpF
+          T0YKY2F0IDw8ICJFT0YiID4gL2V0Yy91Y2ktZGVmYXVsdHMvODAtcm9vdGZzLXJlc2l6ZQppZiBb
+          ICEgLWUgL2V0Yy9yb290ZnMtcmVzaXplIF0gXAogICYmIFsgLWUgL2V0Yy9yb290cHQtcmVzaXpl
+          IF0gXAogICYmIFsgIiQoY2F0IC9ldGMvcm9vdHB0LXJlc2l6ZSkiICE9ICIkKGNhdCAvcHJvYy9z
+          eXMva2VybmVsL3JhbmRvbS9ib290X2lkKSIgXSBcCiAgJiYgdHlwZSBsb3NldHVwID4gL2Rldi9u
+          dWxsIFwKICAmJiB0eXBlIHJlc2l6ZTJmcyA+IC9kZXYvbnVsbCBcCiAgJiYgbG9jayAtbiAvdmFy
+          L2xvY2svcm9vdC1yZXNpemUKdGhlbgogICMgQXQgYm9vdCB0aGlzIHJ1bnMgYmVmb3JlIHRoZSBz
+          eXN0ZW0gbG9nIHN0YXJ0cywgc28gYWxzbyBsb2cgdG8gdGhlIGtlcm5lbCBsb2cgKGRtZXNnLCBs
+          b2dyZWFkKQogIGxvZygpIHsgbG9nZ2VyIC10IGV4cGFuZC1yb290ICIkMSI7IGVjaG8gImV4cGFu
+          ZC1yb290OiAkMSIgPiAvZGV2L2ttc2c7IH0KICBST09UX0JMSz0iJChyZWFkbGluayAtZiAvc3lz
+          L2Rldi9ibG9jay8iJChhd2sgLWUgXAogICAgJyQ5PT0iL2Rldi9yb290IntwcmludCAkMzsgZXhp
+          dH0nIC9wcm9jL3NlbGYvbW91bnRpbmZvKSIpIgogIFJPT1RfREVWPSIvZGV2LyR7Uk9PVF9CTEsj
+          IyovfSIKICBMT09QX0RFVj0iJChhd2sgLWUgJyQ1PT0iL292ZXJsYXkie3ByaW50ICQ5OyBleGl0
+          fScgXAogICAgL3Byb2Mvc2VsZi9tb3VudGluZm8pIgogIG1vdW50X3Jvb3QgZG9uZQogIHJtIC1m
+          IC9zeXN1cGdyYWRlLnRneiAvdG1wL3N5c3VwZ3JhZGUudGFyCiAgIyBNYXJrIHRoaXMgZG9uZSBi
+          ZWZvcmUgcmVzaXppbmc6IGlmIHRoZSByZXNpemUgZmFpbHMsIGl0IGlzIG5vdCByZXRyaWVkIGlu
+          IGEgcmVib290IGxvb3AKICB0b3VjaCAvZXRjL3Jvb3Rmcy1yZXNpemU7IHN5bmMKICBpZiBbIC1u
+          ICIke0xPT1BfREVWfSIgXSBcCiAgICAmJiBbICIkKGF3ayAtZSAnJDI9PSIvb3ZlcmxheSJ7cHJp
+          bnQgJDM7IGV4aXR9JyAvcHJvYy9tb3VudHMpIiAhPSBmMmZzIF0KICB0aGVuCiAgICAjIHNxdWFz
+          aGZzIGltYWdlIHdpdGggYW4gZXh0NCBvdmVybGF5OiByZXNpemUyZnMgZ3Jvd3MgaXQgb25saW5l
+          CiAgICByZXNpemUyZnMgLWYgIiR7TE9PUF9ERVZ9IgogICAgcmVib290CiAgZWxpZiBbIC1uICIk
+          e0xPT1BfREVWfSIgXQogIHRoZW4KICAgICMgc3F1YXNoZnMgaW1hZ2Ugd2l0aCBhbiBmMmZzIG92
+          ZXJsYXkgKG1hZGUgd2hlbiB0aGUgb3ZlcmxheSBpcyAxMDAgTWlCIG9yIG1vcmUpOiBmMmZzIGNh
+          bid0IGJlCiAgICAjIGdyb3duIHdoaWxlIG1vdW50ZWQuIFdpdGggaXQgcmVhZC1vbmx5LCBncm93
+          IGl0IHRocm91Z2ggYSBzZWNvbmQgbG9vcCBkZXZpY2UsIHRoZW4gcmVib290CiAgICBpZiB0eXBl
+          IHJlc2l6ZS5mMmZzID4gL2Rldi9udWxsIFwKICAgICAgJiYgbW91bnQgLW8gcmVtb3VudCxybyAv
+          ICYmIG1vdW50IC1vIHJlbW91bnQscm8gL292ZXJsYXkKICAgIHRoZW4KICAgICAgRjJGU19ERVY9
+          IiQobG9zZXR1cCAtZikiICYmIGxvc2V0dXAgIiR7RjJGU19ERVZ9IiAiJHtMT09QX0RFVn0iIFwK
+          ICAgICAgICAmJiByZXNpemUuZjJmcyAiJHtGMkZTX0RFVn0iCiAgICAgIGxvc2V0dXAgLWQgIiR7
+          RjJGU19ERVZ9IgogICAgICByZWJvb3QKICAgIGVsc2UKICAgICAgbW91bnQgLW8gcmVtb3VudCxy
+          dyAvIDI+L2Rldi9udWxsCiAgICAgIHJtIC1mIC9ldGMvcm9vdGZzLXJlc2l6ZQogICAgICBsb2cg
+          ImNvdWxkIG5vdCBncm93IHRoZSBmMmZzIG92ZXJsYXkgKGluc3RhbGwgZjJmcy10b29scywgb3Ig
+          aXQgaXMgYnVzeSksIG5vdCByZXNpemVkIgogICAgZmkKICBlbGlmIG1vdW50IC1vIHJlbW91bnQs
+          cm8gLwogIHRoZW4KICAgICMgZXh0NCBpbWFnZTogdGhlIGtlcm5lbCBjYW4ndCBncm93IE9wZW5X
+          cnQncyBleHQ0IGltYWdlIG9ubGluZSwgYW5kIHJlc2l6aW5nIGl0IG9mZmxpbmUgd2hpbGUKICAg
+          ICMgaXQgaXMgbW91bnRlZCByZWFkLXdyaXRlIGNvcnJ1cHRzIGl0LiBXaXRoIC8gcmVhZC1vbmx5
+          LCBjaGVjayBhbmQgZ3JvdyBpdCB0aHJvdWdoIGEgbG9vcAogICAgIyBkZXZpY2UgKHNvIHRoZSB0
+          b29scyBkb24ndCBzZWUgaXQgYXMgbW91bnRlZCksIHRoZW4gcmVib290IGJlZm9yZSBhbnl0aGlu
+          ZyBjYW4gd3JpdGUgdG8gaXQKICAgIExPT1BfREVWPSIkKGxvc2V0dXAgLWYpIiAmJiBsb3NldHVw
+          ICIke0xPT1BfREVWfSIgIiR7Uk9PVF9ERVZ9IiB8fCBMT09QX0RFVj0iIgogICAgRlNDSz0wCiAg
+          ICBbIC1uICIke0xPT1BfREVWfSIgXSAmJiB0eXBlIGUyZnNjayA+IC9kZXYvbnVsbCAmJiB7IGUy
+          ZnNjayAtZiAteSAiJHtMT09QX0RFVn0iOyBGU0NLPSQ/OyB9CiAgICAjIGUyZnNjayBleGl0IGNv
+          ZGVzIDQgYW5kIHVwOiBlcnJvcnMgbGVmdCB1bmNvcnJlY3RlZCwgb3IgaXQgZmFpbGVkLiBEb24n
+          dCByZXNpemUgdGhlbgogICAgaWYgWyAtbiAiJHtMT09QX0RFVn0iIF0gJiYgWyAkKCggRlNDSyAm
+          IH4zICkpIC1lcSAwIF0KICAgIHRoZW4KICAgICAgcmVzaXplMmZzIC1mICIke0xPT1BfREVWfSIK
+          ICAgICAgIyByZXNpemUyZnMgbGVhdmVzIHRoZSByZXNpemUgaW5vZGUncyBzaXplIHN0YWxlIG9u
+          IHRoZXNlIGltYWdlczsgZTJmc2NrIGNvcnJlY3RzIGl0CiAgICAgIHR5cGUgZTJmc2NrID4gL2Rl
+          di9udWxsICYmIGUyZnNjayAtZiAteSAiJHtMT09QX0RFVn0iCiAgICBlbHNlCiAgICAgIGxvZyAi
+          cm9vdCBmaWxlc3lzdGVtIG5vdCByZXNpemVkIChsb29wIGRldmljZSAnJHtMT09QX0RFVn0nLCBl
+          MmZzY2sgZXhpdCBjb2RlICR7RlNDS30pIgogICAgZmkKICAgIFsgLW4gIiR7TE9PUF9ERVZ9IiBd
+          ICYmIGxvc2V0dXAgLWQgIiR7TE9PUF9ERVZ9IgogICAgc3luYwogICAgcmVib290CiAgZWxzZQog
+          ICAgIyBTb21ldGhpbmcgaG9sZHMgLyBvcGVuIGZvciB3cml0aW5nOiB0cnkgYWdhaW4gYXQgdGhl
+          IG5leHQgYm9vdCwgd2l0aG91dCByZWJvb3Rpbmcgbm93CiAgICBybSAtZiAvZXRjL3Jvb3Rmcy1y
+          ZXNpemUKICAgIGxvZyAiY291bGQgbm90IHJlbW91bnQgLyByZWFkLW9ubHksIHJvb3QgZmlsZXN5
+          c3RlbSBub3QgcmVzaXplZCIKICBmaQpmaQpleGl0IDEKRU9GCiMgS2VlcCBhIGNvcHkgb2YgdGhp
+          cyBzY3JpcHQsIHRvIGNvbXBhcmUgd2l0aCB0aGUgd2lraSBsYXRlciAoaXRzIGRhdGUgaXMgd2hl
+          biBpdCB3YXMgcHVsbGVkKQpbIC1mIGV4cGFuZC1yb290LnNoIF0gJiYgY3AgZXhwYW5kLXJvb3Qu
+          c2ggL2V0Yy9leHBhbmQtcm9vdC5zaAojIEtlZXAgdGhlc2UgYWNyb3NzIGEgc3lzdXBncmFkZTog
+          ZHJvcCBhbnkgZWFybGllciBjb3BpZXMgb2YgdGhlc2UgbGluZXMsIHRoZW4gYWRkIGVhY2ggb25j
+          ZQpncmVwIC12eEYgLWUgL2V0Yy91Y2ktZGVmYXVsdHMvNzAtcm9vdHB0LXJlc2l6ZSAtZSAvZXRj
+          L3VjaS1kZWZhdWx0cy84MC1yb290ZnMtcmVzaXplIFwKICAtZSAvZXRjL2V4cGFuZC1yb290LnNo
+          IC9ldGMvc3lzdXBncmFkZS5jb25mID4gL3RtcC9zeXN1cGdyYWRlLmNvbmYubmV3CmNhdCA8PCAi
+          RU9GIiA+PiAvdG1wL3N5c3VwZ3JhZGUuY29uZi5uZXcKL2V0Yy91Y2ktZGVmYXVsdHMvNzAtcm9v
+          dHB0LXJlc2l6ZQovZXRjL3VjaS1kZWZhdWx0cy84MC1yb290ZnMtcmVzaXplCi9ldGMvZXhwYW5k
+          LXJvb3Quc2gKRU9GCmNhdCAvdG1wL3N5c3VwZ3JhZGUuY29uZi5uZXcgPiAvZXRjL3N5c3VwZ3Jh
+          ZGUuY29uZiAmJiBybSAvdG1wL3N5c3VwZ3JhZGUuY29uZi5uZXcKIyBFbmQgb2YgZXhwYW5kLXJv
+          b3Quc2gK
+B64_EOF
           fi
 
-          echo "Using official expand-root script from repository: ${SRC_SCRIPT}"
-          # Normalize CRLF just in case it was edited on Windows
-          tr -d '\r' < "${SRC_SCRIPT}" > files/etc/expand-root.sh
           chmod +x files/etc/expand-root.sh
           sh -n files/etc/expand-root.sh
-
-          if ! grep -q "70-rootpt-resize" files/etc/expand-root.sh || ! grep -q "80-rootfs-resize" files/etc/expand-root.sh; then
-            echo "ERROR: ${SRC_SCRIPT} does not contain 70-rootpt-resize and 80-rootfs-resize blocks."
-            exit 1
-          fi
 
           if [ "${{ inputs.auto_expand_root }}" = "true" ]; then
             # Extract ONLY the two official uci-defaults heredoc payloads verbatim into files/etc/uci-defaults/
@@ -865,5 +1009,5 @@ jobs:
             - **LAN IPv6:** Disabled by default (`delegate=0`, RA/DHCPv6/NDP disabled, `ip6assign`/`ula_prefix` removed)
             - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, native `qfirehose` + `luci-app-qfirehose`
             - **Wi-Fi:** Netgear A6210 (`kmod-mt76x2u` + `${{ env.WPAD_PKG }}`), auto-AP `${{ inputs.wifi_ssid }}`
-            - **CM4 Root Resize:** Official `expand-root.sh` from repo (`auto_expand_root=${{ inputs.auto_expand_root }}`)
+            - **CM4 Root Resize:** Official OpenWrt `expand-root.sh` (`auto_expand_root=${{ inputs.auto_expand_root }}`)
           files: release_out/*
