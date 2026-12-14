@@ -621,70 +621,61 @@ jobs:
             'fi' \
             > files/etc/uci-defaults/97-mwan3-modem-setup
 
-          #    Write a clean /etc/config/mwan3 with ONLY wan + modem (no wan6, wanb, wanb6, etc.)
-          #    NOTE: All mwan3 section names are <= 15 chars
+          #    Append mwan3 configuration ONLY if include_mwan3=true
           if [ "${INCLUDE_MWAN3}" = "true" ]; then
-            cat << 'MWAN3_SCRIPT_EOF' >> files/etc/uci-defaults/97-mwan3-modem-setup
-          if [ -f /etc/config/mwan3 ]; then
-            cat << 'MWAN3_CFG_EOF' > /etc/config/mwan3
-          config globals 'globals'
-          	option mmx_mask '0x3F00'
-
-          config interface 'wan'
-          	option enabled '1'
-          	option family 'ipv4'
-          	option initial_state 'online'
-          	list track_ip '1.1.1.1'
-          	list track_ip '8.8.8.8'
-          	option reliability '1'
-          	option count '1'
-          	option timeout '4'
-          	option interval '10'
-
-          config interface 'modem'
-          	option enabled '1'
-          	option family 'ipv4'
-          	option initial_state 'online'
-          	list track_ip '1.1.1.1'
-          	list track_ip '8.8.8.8'
-          	option reliability '1'
-          	option count '1'
-          	option timeout '5'
-          	option interval '10'
-
-          config member 'wan_m1_w3'
-          	option interface 'wan'
-          	option metric '1'
-          	option weight '3'
-
-          config member 'modem_m2_w2'
-          	option interface 'modem'
-          	option metric '2'
-          	option weight '2'
-
-          config member 'modem_m1_w3'
-          	option interface 'modem'
-          	option metric '1'
-          	option weight '3'
-
-          config policy 'wan_failover'
-          	list use_member 'wan_m1_w3'
-          	list use_member 'modem_m2_w2'
-          	option last_resort 'default'
-
-          config policy 'balanced'
-          	list use_member 'wan_m1_w3'
-          	list use_member 'modem_m1_w3'
-          	option last_resort 'default'
-
-          config rule 'default_rule_v4'
-          	option dest_ip '0.0.0.0/0'
-          	option proto 'all'
-          	option family 'ipv4'
-          	option use_policy 'wan_failover'
-          MWAN3_CFG_EOF
-          fi
-          MWAN3_SCRIPT_EOF
+            printf '%s\n' \
+              'if [ -f /etc/config/mwan3 ]; then' \
+              '  : > /etc/config/mwan3' \
+              '  uci set mwan3.globals=globals' \
+              '  uci set mwan3.globals.mmx_mask="0x3F00"' \
+              '  uci set mwan3.wan=interface' \
+              '  uci set mwan3.wan.enabled="1"' \
+              '  uci set mwan3.wan.family="ipv4"' \
+              '  uci set mwan3.wan.initial_state="online"' \
+              '  uci add_list mwan3.wan.track_ip="1.1.1.1"' \
+              '  uci add_list mwan3.wan.track_ip="8.8.8.8"' \
+              '  uci set mwan3.wan.reliability="1"' \
+              '  uci set mwan3.wan.count="1"' \
+              '  uci set mwan3.wan.timeout="4"' \
+              '  uci set mwan3.wan.interval="10"' \
+              '  uci set mwan3.modem=interface' \
+              '  uci set mwan3.modem.enabled="1"' \
+              '  uci set mwan3.modem.family="ipv4"' \
+              '  uci set mwan3.modem.initial_state="online"' \
+              '  uci add_list mwan3.modem.track_ip="1.1.1.1"' \
+              '  uci add_list mwan3.modem.track_ip="8.8.8.8"' \
+              '  uci set mwan3.modem.reliability="1"' \
+              '  uci set mwan3.modem.count="1"' \
+              '  uci set mwan3.modem.timeout="5"' \
+              '  uci set mwan3.modem.interval="10"' \
+              '  uci set mwan3.wan_m1_w3=member' \
+              '  uci set mwan3.wan_m1_w3.interface="wan"' \
+              '  uci set mwan3.wan_m1_w3.metric="1"' \
+              '  uci set mwan3.wan_m1_w3.weight="3"' \
+              '  uci set mwan3.modem_m2_w2=member' \
+              '  uci set mwan3.modem_m2_w2.interface="modem"' \
+              '  uci set mwan3.modem_m2_w2.metric="2"' \
+              '  uci set mwan3.modem_m2_w2.weight="2"' \
+              '  uci set mwan3.modem_m1_w3=member' \
+              '  uci set mwan3.modem_m1_w3.interface="modem"' \
+              '  uci set mwan3.modem_m1_w3.metric="1"' \
+              '  uci set mwan3.modem_m1_w3.weight="3"' \
+              '  uci set mwan3.wan_failover=policy' \
+              '  uci add_list mwan3.wan_failover.use_member="wan_m1_w3"' \
+              '  uci add_list mwan3.wan_failover.use_member="modem_m2_w2"' \
+              '  uci set mwan3.wan_failover.last_resort="default"' \
+              '  uci set mwan3.balanced=policy' \
+              '  uci add_list mwan3.balanced.use_member="wan_m1_w3"' \
+              '  uci add_list mwan3.balanced.use_member="modem_m1_w3"' \
+              '  uci set mwan3.balanced.last_resort="default"' \
+              '  uci set mwan3.default_rule_v4=rule' \
+              '  uci set mwan3.default_rule_v4.dest_ip="0.0.0.0/0"' \
+              '  uci set mwan3.default_rule_v4.proto="all"' \
+              '  uci set mwan3.default_rule_v4.family="ipv4"' \
+              '  uci set mwan3.default_rule_v4.use_policy="wan_failover"' \
+              '  uci commit mwan3' \
+              'fi' \
+              >> files/etc/uci-defaults/97-mwan3-modem-setup
           fi
           echo 'exit 0' >> files/etc/uci-defaults/97-mwan3-modem-setup
 
@@ -925,7 +916,7 @@ jobs:
             - **Distro / Version:** `${{ env.DISTRO }}` `${{ env.VERSION }}` (`${{ inputs.version_mode }}`)
             - **Target:** `${{ inputs.device }}` (`${{ env.TARGET }}/${{ env.SUBTARGET }}`, `${{ env.PROFILE }}`)
             - **DPI Filtering:** OpenAppFilter `${{ env.OAF_TAG }}` (`${{ inputs.oaf_source }}`, flow offloading disabled)
-            - **Multi-WAN:** `include_mwan3=${{ inputs.include_mwan3 }}` (when `true`: native `nftables` `mwan3-nft` with `wan` metric 10 + `modem` auto-metric 20, `ipv4v6` bearer, `delegate=0`, policy `wan_failover`; clean config with only `wan` + `modem`, no `wan6`/`wanb`/`wanb6`)
+            - **Multi-WAN:** `include_mwan3=${{ inputs.include_mwan3 }}` (when `true`: native `nftables` `mwan3-nft` with `wan` metric 10 + `modem` auto-metric 20, `ipv4v6` bearer, `delegate=0`; `wan6`/`wanb`/`wanb6` disabled)
             - **LAN IPv6:** Disabled by default (`delegate=0`, RA/DHCPv6/NDP disabled, `ip6assign`/`ula_prefix` removed)
             - **5G Modem:** `ModemManager`, `luci-app-5gmodem`, native `qfirehose` + `luci-app-qfirehose`
             - **Wi-Fi:** Netgear A6210 (`kmod-mt76x2u` + `${{ env.WPAD_PKG }}`), auto-AP `${{ inputs.wifi_ssid }}`
