@@ -1,4 +1,4 @@
-name: Build Custom 5G + OAF Firmware (SDK + ImageBuilder)
+name: Build Custom 5G + OAF Firmware (SDK + ImageBuilder) mwan3-fixed
 
 on:
   workflow_dispatch:
@@ -861,7 +861,11 @@ jobs:
             PKGS="${PKGS} kmod-usb-net-rtl8152"
           fi
 
-          make image PROFILE="${{ env.PROFILE }}" FILES="${GITHUB_WORKSPACE}/files" PACKAGES="${PKGS}"
+          if ! make image V=s PROFILE="${{ env.PROFILE }}" FILES="${GITHUB_WORKSPACE}/files" PACKAGES="${PKGS}"; then
+            echo "=== ib/Makefile lines 235-270 ==="
+            nl -ba Makefile | sed -n '235,270p'
+            exit 1
+          fi
 
       - name: Verify built package manifest
         working-directory: ib
