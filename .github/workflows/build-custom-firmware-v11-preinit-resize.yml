@@ -1,4 +1,4 @@
-name: Build Custom 5G + OAF Firmware (SDK + ImageBuilder)
+name: Build Custom 5G + OAF Firmware (SDK + ImageBuilder) preinit-resize
 
 on:
   workflow_dispatch:
